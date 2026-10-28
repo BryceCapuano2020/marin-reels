@@ -175,13 +175,17 @@ def test_recording_gap_splits_runs_and_blanks_grade() -> None:
     segs = [
         Seg(20, 8.0),
         Seg(20, 60 * KMH),
-        Seg(20, 60 * KMH, gap=True),
+        Seg(8, 60 * KMH, gap=True),
         Seg(20, 60 * KMH),
         Seg(20, 8.0),
     ]
-    ms = descents(segs, MomentConfig(spots=(), descent_merge_gap_s=5.0))
+    # 8 s gap is above break_gap_s (5) but below the merge gap (10): still two runs
+    ms = descents(segs)
     assert len(ms) == 2
     assert all(float(m.tags["duration_s"]) <= 22 for m in ms)
+    df = make_ride(segs).data
+    k = int((df["dt_s"] > 5).to_numpy().argmax())
+    assert df["grade_pct"].iloc[k - 5 : k + 5].isna().all()
 
 
 def test_short_dropout_does_not_end_run() -> None:
@@ -193,6 +197,15 @@ def test_short_dropout_does_not_end_run() -> None:
         Seg(20, 8.0),
     ]
     assert len(descents(segs)) == 1
+
+
+def test_stop_elevation_tag_omitted_when_altitude_unknown() -> None:
+    ride = make_ride([Seg(30, 8.0), Seg(40, 0.0), Seg(30, 8.0)])
+    (stop,) = of_kind(find_moments(ride, NO_SPOTS), "stop")
+    assert stop.tags["elevation_m"] == pytest.approx(100, abs=1)
+    ride.data["altitude_smooth_m"] = float("nan")
+    (stop,) = of_kind(find_moments(ride, NO_SPOTS), "stop")
+    assert "elevation_m" not in stop.tags and "top_elevation_m" not in stop.tags
 
 
 def test_stop_from_zero_speed_and_short_stop_ignored() -> None:
@@ -307,6 +320,6 @@ def test_real_ride_moments() -> None:
     ms = find_moments(load_fit(FAT_CAKE))
     kinds = {m.kind for m in ms}
     assert {"climb", "fast_descent"} <= kinds
-    assert all(m.duration_s < 90 for m in ms)
+    assert all(m.duration_s <= 85 for m in ms)
     assert [m.start_elapsed_s for m in ms] == sorted(m.start_elapsed_s for m in ms)
     assert all(0 <= m.score <= 1 for m in ms)

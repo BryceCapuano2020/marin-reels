@@ -165,10 +165,17 @@ def _hysteresis(v: list[float], enter: float, exit_: float, brk: list[bool]) -> 
     return runs
 
 
-def _merge_close(runs: list[Run], t: FloatArray, gap_s: float) -> list[Run]:
+def _merge_close(
+    runs: list[Run], t: FloatArray, gap_s: float, brk: list[bool] | None = None
+) -> list[Run]:
+    """Merge runs closer than ``gap_s``; never across a recording break if ``brk`` is given."""
     out: list[Run] = []
     for r in runs:
-        if out and t[r[0]] - t[out[-1][1]] <= gap_s:
+        if (
+            out
+            and t[r[0]] - t[out[-1][1]] <= gap_s
+            and not (brk is not None and any(brk[out[-1][1] + 1 : r[0] + 1]))
+        ):
             out[-1] = (out[-1][0], r[1])
         else:
             out.append(r)
@@ -293,7 +300,7 @@ class _Detector:
         min_s: float,
     ) -> list[Run]:
         runs = _hysteresis(values.tolist(), enter, exit_, self.brk)
-        runs = _merge_close(runs, self.t, merge_gap_s)
+        runs = _merge_close(runs, self.t, merge_gap_s, self.brk)
         return [r for r in runs if self.t[r[1]] - self.t[r[0]] >= min_s]
 
     def _emit_run(
@@ -422,7 +429,8 @@ class _Detector:
             tags: dict[str, Tag] = {"duration_s": round(dur, 1)}
             if g > 0:
                 tags["recording_gap_s"] = round(g, 1)
-            tags["top_elevation_m"] = round(float(np.nan_to_num(self.alt[i], nan=0.0)), 0)
+            if math.isfinite(self.alt[i]):
+                tags["elevation_m"] = round(float(self.alt[i]), 0)
             # A stop clip is the arrival; the rest of a long stop is uninteresting.
             self._emit("stop", s, min(e, s + c.core_cap_s), _clip01(dur / 300.0), tags, s)
 

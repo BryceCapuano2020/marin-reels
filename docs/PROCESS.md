@@ -14,7 +14,7 @@ How work gets done on this repo. Written for Claude (the orchestrator); Bryce is
 2. Write a brief: goal, files/area, interfaces, acceptance criteria, how to test, and "done looks like".
 3. Worker: branch `feat/<slug>` / `fix/<slug>` / `chore/<slug>`, implement, run the local checks, push, open PR.
 4. Reviewer subagent checks the diff; fix anything real.
-5. CI green → orchestrator squash-merges (`gh pr merge --squash --delete-branch`). No human approval needed.
+5. CI green → orchestrator squash-merges (`gh pr checks <n> --watch` then `gh pr merge <n> --squash --delete-branch`). No human approval needed. Branch protection isn't available on a free private repo, so this gate is enforced by process: never merge or push to `main` with red or pending checks.
 6. Update the milestone checklist in `PLAN.md` when a milestone's "done when" is met. Milestone criteria that need Bryce's judgment (e.g. "flags match what you remember") get flagged to him rather than self-certified.
 
 ## Checks (local = CI)

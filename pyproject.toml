@@ -3,13 +3,22 @@ name = "marin-reels"
 version = "0.1.0"
 description = "Turn Marin road rides (360 footage + .fit) into Instagram Reels"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "fitdecode>=0.11.0",
+    "numpy>=2.5.4",
+    "pandas>=3.1.0",
+]
 
 [project.scripts]
 marin-reels = "marin_reels.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pandas-stubs>=3.0.5.260914",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -29,3 +38,7 @@ files = ["src", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["ride: needs real ride data in rides/ (skipped in CI)"]
+
+[[tool.mypy.overrides]]
+module = ["fitdecode"]
+ignore_missing_imports = true

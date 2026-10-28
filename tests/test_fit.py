@@ -100,6 +100,32 @@ def test_grade_with_gaps_and_missing_altitude() -> None:
     assert df["grade_pct"].dropna().iloc[5:-5].to_numpy() == pytest.approx(6.0, abs=1.5)
 
 
+def test_grade_nan_across_recording_gap() -> None:
+    recs = _ride(120, 6.0)
+    del recs[50:80]  # 31 s gap
+    df = records_to_frame(recs)
+    assert df["dt_s"].max() == 31
+    gap_row = int(np.nanargmax(df["dt_s"].to_numpy()))
+    # windows spanning the gap are blank, far-away windows are fine
+    assert df["grade_pct"].iloc[gap_row - 7 : gap_row + 7].isna().all()
+    assert df["grade_pct"].iloc[10:35].to_numpy() == pytest.approx(6.0, abs=0.5)
+    assert df["grade_pct"].iloc[gap_row + 12 : -12].to_numpy() == pytest.approx(6.0, abs=0.5)
+
+
+def test_altitude_not_interpolated_across_long_gap() -> None:
+    recs = _ride(120, 6.0)
+    for i in range(50, 80):  # 30 s of records with no altitude
+        recs[i]["enhanced_altitude"] = None
+    df = records_to_frame(recs)
+    # these rows keep their timestamps (dt == 1) but altitude is unknown for 30 s
+    assert df["altitude_smooth_m"].iloc[60:70].isna().all()
+    assert df["altitude_smooth_m"].iloc[:40].notna().all()
+    # a short dropout is still interpolated
+    recs = _ride(60, 6.0)
+    recs[30]["enhanced_altitude"] = None
+    assert records_to_frame(recs)["altitude_smooth_m"].notna().all()
+
+
 def test_elevation_gain_and_summary() -> None:
     df = records_to_frame(_ride(100, 10.0, heart_rate=140, power=250))
     assert elevation_gain_m(df) == pytest.approx(99 * 5 * 0.1, abs=4)
@@ -145,6 +171,16 @@ def test_real_ride() -> None:
     assert ride.metadata.manufacturer
 
 
-def test_cli_fit_summary_missing_file() -> None:
-    with pytest.raises(FileNotFoundError):
-        main(["fit-summary", "does-not-exist.fit"])
+def test_cli_fit_summary_missing_file(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["fit-summary", "does-not-exist.fit"]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert len(cap.err.strip().splitlines()) == 1
+    assert "not found" in cap.err
+
+
+def test_cli_fit_summary_bad_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bad = tmp_path / "bad.fit"
+    bad.write_bytes(b"this is not a fit file at all")
+    assert main(["fit-summary", str(bad)]) == 1
+    assert len(capsys.readouterr().err.strip().splitlines()) == 1

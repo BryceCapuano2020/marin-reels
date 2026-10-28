@@ -75,6 +75,7 @@ class FitConfig:
     grade_window_s: int = 15  # grade is measured across +/- half this many rows
     min_grade_distance_m: float = 20.0  # below this distance across the window, grade is NaN
     max_abs_grade_pct: float = 40.0  # derived grades beyond this are treated as noise (NaN)
+    max_gap_s: float = 5.0  # a recording gap longer than this blanks grade / altitude across it
 
 
 @dataclass(frozen=True)
@@ -116,27 +117,55 @@ def _coord(rec: Mapping[str, Any], name: str) -> float:
 
 
 def derive_grade(
-    altitude_m: pd.Series[float], distance_m: pd.Series[float], config: FitConfig
+    altitude_m: pd.Series[float],
+    distance_m: pd.Series[float],
+    config: FitConfig,
+    elapsed_s: pd.Series[float] | None = None,
 ) -> tuple[pd.Series[float], pd.Series[float]]:
     """Return (smoothed altitude, grade %) from raw altitude and cumulative distance.
 
     Altitude is median-filtered then mean-filtered to remove barometer quantisation,
     and grade is rise over run across a centred window (not point-to-point), so it is
     stable at low speed. Windows covering less than ``min_grade_distance_m`` give NaN.
+
+    If ``elapsed_s`` is given, recording gaps are respected: grade is NaN wherever the
+    grade window contains a record-to-record gap longer than ``config.max_gap_s``, and
+    missing altitude is not interpolated across such a gap (smoothed altitude is NaN there).
     """
-    alt = altitude_m.interpolate(limit_direction="both")
+    half = max(config.grade_window_s // 2, 1)
+    gap_blank = pd.Series(False, index=altitude_m.index)
+    window_has_gap = pd.Series(False, index=altitude_m.index)
+    if elapsed_s is None:
+        alt = altitude_m.interpolate(limit_direction="both")
+    else:
+        valid = altitude_m.notna()
+        t = elapsed_s.astype("float64")
+        span = t.where(valid).bfill() - t.where(valid).ffill()
+        gap_blank = altitude_m.isna() & (span > config.max_gap_s)
+        alt = altitude_m.set_axis(t.to_numpy()).interpolate(method="index", limit_direction="both")
+        alt = alt.set_axis(altitude_m.index).where(~gap_blank)
+        dt = t.diff()
+        recent = dt.rolling(2 * half, min_periods=1).max()
+        window_has_gap = (recent.shift(-half).fillna(recent) > config.max_gap_s).fillna(False)
     w = max(config.altitude_smooth_s, 1)
     smooth = alt.rolling(w, center=True, min_periods=1).median()
     smooth = smooth.rolling(w, center=True, min_periods=1).mean()
-    half = max(config.grade_window_s // 2, 1)
+    smooth = smooth.where(~gap_blank)
     dist = distance_m.ffill()
+    # Centred window first; where it is unavailable (edges, blanked altitude) fall back to a
+    # one-sided window, taking rise and run from the same side so they stay consistent.
     rise = smooth.shift(-half) - smooth.shift(half)
     run = dist.shift(-half) - dist.shift(half)
-    # Edges: fall back to a one-sided window so first/last rows still get a value.
-    rise = rise.fillna(smooth.shift(-half) - smooth).fillna(smooth - smooth.shift(half))
-    run = run.fillna(dist.shift(-half) - dist).fillna(dist - dist.shift(half))
+    for r2, d2 in (
+        (smooth.shift(-half) - smooth, dist.shift(-half) - dist),
+        (smooth - smooth.shift(half), dist - dist.shift(half)),
+    ):
+        missing = rise.isna() | run.isna()
+        rise = rise.where(~missing, r2)
+        run = run.where(~missing, d2)
     grade = (rise / run.where(run >= config.min_grade_distance_m)) * 100.0
     grade = grade.where(grade.abs() <= config.max_abs_grade_pct)
+    grade = grade.where(~window_has_gap)
     return smooth, grade
 
 
@@ -165,7 +194,9 @@ def records_to_frame(
     secs = (df["timestamp"] - df["timestamp"].iloc[0]).dt.total_seconds()
     df["elapsed_s"] = secs
     df["dt_s"] = secs.diff()
-    df["altitude_smooth_m"], df["grade_pct"] = derive_grade(df["altitude_m"], df["distance_m"], cfg)
+    df["altitude_smooth_m"], df["grade_pct"] = derive_grade(
+        df["altitude_m"], df["distance_m"], cfg, df["elapsed_s"]
+    )
     return df[list(COLUMNS)]
 
 

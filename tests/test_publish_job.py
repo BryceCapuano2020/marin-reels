@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -8,9 +9,13 @@ import pytest
 from marin_reels.publish.config import JobConfig
 from marin_reels.publish.instagram import (
     ApiError,
+    AuthError,
     Insights,
+    InsightsUnavailableError,
     PublishedReel,
-    Quota,
+    PublishUncertainError,
+    QuotaExceededError,
+    RateLimitError,
     TrialParams,
 )
 from marin_reels.publish.job import (
@@ -34,7 +39,11 @@ def at(day: int, hour: int, minute: int = 0) -> datetime:
 class FakeClient:
     def __init__(self) -> None:
         self.calls: list[tuple[Path, str, bool, TrialParams | None]] = []
-        self.fail: Exception | None = None
+        self.fail: Exception | None = None  # raised before any container exists
+        self.fail_after_container: Exception | None = None  # container made, publish failed
+        self.live: PublishedReel | None = None  # what check_published reports
+        self.check_error: Exception | None = None
+        self.checks: list[str] = []
         self.quota_used = 0
         self.insight_values: dict[str, float] = {
             "views": 1000,
@@ -48,9 +57,6 @@ class FakeClient:
         }
         self.insight_fail: set[str] = set()
 
-    def quota(self) -> Quota:
-        return Quota(self.quota_used, 100)
-
     def publish_reel(
         self,
         video_path: Path,
@@ -59,17 +65,35 @@ class FakeClient:
         share_to_feed: bool = True,
         thumb_offset_ms: int | None = None,
         trial: TrialParams | None = None,
+        before_publish: Callable[[str], None] | None = None,
     ) -> PublishedReel:
+        if self.quota_used >= 100:
+            raise QuotaExceededError("limit")
         if self.fail:
             raise self.fail
+        n = len(self.calls) + 1
+        if before_publish:
+            before_publish(f"C{n}")
+        if self.fail_after_container:
+            raise self.fail_after_container
         self.calls.append((video_path, caption, share_to_feed, trial))
-        n = len(self.calls)
         return PublishedReel(f"M{n}", f"C{n}", f"https://ig/{n}")
+
+    def check_published(
+        self, container_id: str, caption: str, since: datetime
+    ) -> PublishedReel | None:
+        self.checks.append(container_id)
+        if self.check_error:
+            raise self.check_error
+        return self.live
 
     def insights(self, media_id: str) -> Insights:
         if media_id in self.insight_fail:
             raise ApiError("boom")
         return Insights(dict(self.insight_values), {"data": [], "id": media_id})
+
+
+BAD_MEDIA = ApiError("bad media", status=400, code=2207026)  # clip-specific rejection
 
 
 @pytest.fixture
@@ -120,35 +144,47 @@ def test_caption_final_and_relative_path(st: Store, tmp_path: Path) -> None:
     assert c.calls[0][0] == tmp_path / "out/r1/c.mp4" and c.calls[0][1] == "edited"
 
 
-def test_guard_blocks_within_20h(st: Store) -> None:
+def test_one_post_per_local_day(st: Store) -> None:
+    for _ in range(3):
+        approved(st)
+    c = FakeClient()
+    assert run_daily(st, c, at(2, 8, 5), CFG).action == "posted"
+    res = run_daily(st, c, at(2, 23, 0), CFG)  # 15 h later but same local day
+    assert (res.action, res.reason) == ("skipped", "already_posted_today")
+    assert res.eligible_at == at(3, 0)
+    assert len(c.calls) == 1
+
+
+def test_day_boundary_uses_local_time_not_utc(st: Store) -> None:
     approved(st)
     approved(st)
     c = FakeClient()
-    assert run_daily(st, c, at(2, 8, 5), CFG).action == "posted"
-    res = run_daily(st, c, at(3, 3, 0), CFG)  # 19 h later
-    assert (res.action, res.reason) == ("skipped", "guard")
-    assert res.eligible_at == at(2, 8, 5) + timedelta(hours=20)
-    assert len(c.calls) == 1
-    # Same-day later invocations are blocked too.
-    assert run_daily(st, c, at(2, 18), CFG).reason == "guard"
+    # 21:00 PST on the 2nd is 05:00 UTC on the 3rd; the next local day starts 3 h later.
+    assert run_daily(st, c, at(2, 21), CFG).action == "posted"
+    assert run_daily(st, c, at(2, 23, 30), CFG).reason == "already_posted_today"
 
 
-def test_rotation_and_wrap_skips_a_day(st: Store) -> None:
+def test_min_gap_across_midnight(st: Store) -> None:
+    approved(st)
+    approved(st)
+    c = FakeClient()
+    assert run_daily(st, c, at(2, 23, 0), CFG).action == "posted"
+    res = run_daily(st, c, at(3, 8, 0), CFG)  # new day but only 9 h later
+    assert (res.action, res.reason) == ("skipped", "min_gap")
+    assert res.eligible_at == at(2, 23) + timedelta(hours=12)
+    assert run_daily(st, c, at(3, 12, 0), CFG).action == "posted"
+
+
+def test_rotation_posts_daily(st: Store) -> None:
     for _ in range(5):
         approved(st)
     c = FakeClient()
     slots = []
-    when = [at(2, 8), at(3, 12), at(4, 18)]
-    for t in when:
-        res = run_daily(st, c, t, CFG)
+    for day, hour in [(2, 8), (3, 12), (4, 18), (5, 8)]:  # evening -> morning is 14 h: fine
+        res = run_daily(st, c, at(day, hour), CFG)
         assert res.action == "posted"
         slots.append(res.slot)
-    assert slots == ["morning", "lunch", "evening"]
-    # Next target is morning, but 08:00 next day is only 14 h after the evening post.
-    assert run_daily(st, c, at(5, 9), CFG).reason == "guard"  # 15 h after the evening post
-    nxt = run_daily(st, c, at(5, 18), CFG)
-    assert nxt.reason == "waiting_for_slot" and nxt.eligible_at == at(6, 8)
-    assert run_daily(st, c, at(6, 8), CFG).slot == "morning"
+    assert slots == ["morning", "lunch", "evening", "morning"]
 
 
 def test_late_wake_posts_and_records_actual_slot(st: Store) -> None:
@@ -225,11 +261,11 @@ def test_failure_recorded_and_attempt_cap(tmp_path: Path) -> None:
     st.add_ride(Ride(id="r1", folder="rides/r1"))
     cid = approved(st)
     c = FakeClient()
-    c.fail = ApiError("graph down")
+    c.fail = BAD_MEDIA
     res = run_daily(st, c, at(2, 9), CFG)
     assert res.action == "failed"
     [p] = st.list_posts()
-    assert p.status == "failed" and p.error is not None and "graph down" in p.error
+    assert p.status == "failed" and p.error is not None and "bad media" in p.error
     assert st.get_clip(cid).status == "approved"  # retryable
     assert st.last_post_time() is None
 
@@ -245,7 +281,7 @@ def test_failure_recorded_and_attempt_cap(tmp_path: Path) -> None:
 def test_failure_then_success_on_retry(st: Store) -> None:
     cid = approved(st)
     c = FakeClient()
-    c.fail = ApiError("blip")
+    c.fail = BAD_MEDIA
     run_daily(st, c, at(2, 9), CFG)
     c.fail = None
     res = run_daily(st, c, at(2, 12), CFG)
@@ -278,8 +314,10 @@ def test_dry_run_does_nothing(st: Store, caplog: pytest.LogCaptureFixture) -> No
     assert res.action == "dry_run" and res.clip_id == cid and res.is_trial
     assert c.calls == [] and st.list_posts() == []
     assert "DRY RUN" in caplog.text and "Trial" in caplog.text
-    # No client at all behaves the same.
-    assert run_daily(st, None, at(2, 9), CFG).action == "dry_run"
+    # No client without dry_run is an error, never a silent dry run.
+    with pytest.raises(ValueError):
+        run_daily(st, None, at(2, 9), CFG)
+    assert run_daily(st, None, at(2, 9), JobConfig(dry_run=True)).action == "dry_run"
 
 
 def test_pull_metrics_buckets(st: Store) -> None:
@@ -314,3 +352,125 @@ def test_pull_metrics_errors_and_dry_run(st: Store) -> None:
 
     dry = pull_metrics(st, c, at(3, 10), dry_run=True)
     assert dry.pending == [(ids[0], "1d")] and dry.recorded == []
+
+
+def _intent_count(st: Store) -> int:
+    return len(st.pending_publishes())
+
+
+def test_non_clip_failures_do_not_burn_attempts(st: Store) -> None:
+    cid = approved(st)
+    c = FakeClient()
+    cases = [
+        (AuthError("token expired", code=190), "auth_error", True),
+        (RateLimitError("slow down", code=4), "rate_limited", False),
+        (ApiError("network error: ReadTimeout"), "api_unavailable", False),
+        (ApiError("oops", status=503), "api_unavailable", False),
+    ]
+    for exc, reason, alert in cases:
+        c.fail = exc
+        res = run_daily(st, c, at(2, 9), CFG)
+        assert (res.action, res.reason, res.alert) == ("skipped", reason, alert)
+    assert st.list_posts() == [] and st.get_clip(cid).status == "approved"
+    c.fail = None
+    assert run_daily(st, c, at(2, 9), CFG).action == "posted"  # no cooldown either
+
+
+def test_uncertain_publish_leaves_intent_and_blocks_new_container(st: Store) -> None:
+    approved(st)
+    c = FakeClient()
+    c.fail_after_container = PublishUncertainError("timeout and cannot check")
+    res = run_daily(st, c, at(2, 9), CFG)
+    assert (res.action, res.reason, res.alert) == ("skipped", "publish_uncertain", True)
+    assert st.list_posts() == [] and _intent_count(st) == 1
+
+    # Next run: the check still fails -> stop, no new container is created.
+    c.fail_after_container = None
+    c.check_error = ApiError("still down", status=503)
+    res = run_daily(st, c, at(2, 9, 30), CFG)
+    assert res.reason == "reconcile_failed" and c.calls == [] and _intent_count(st) == 1
+
+
+def test_reconcile_publishing_row_that_went_live(st: Store) -> None:
+    cid = approved(st)
+    c = FakeClient()
+    c.fail_after_container = PublishUncertainError("timeout")
+    run_daily(st, c, at(2, 9), CFG)
+    c.fail_after_container = None
+    c.live = PublishedReel("M99", "C1", "https://ig/live")
+    res = run_daily(st, c, at(2, 9, 20), CFG)
+    assert (res.action, res.reason, res.media_id) == ("posted", "reconciled", "M99")
+    [post] = st.list_posts()
+    assert (post.status, post.ig_media_id, post.permalink) == ("posted", "M99", "https://ig/live")
+    assert post.posted_at == at(2, 9) and post.slot == "morning"
+    assert st.get_clip(cid).status == "posted"
+    assert _intent_count(st) == 0 and c.calls == []
+    # And nothing is published twice afterwards.
+    approved(st)
+    assert run_daily(st, c, at(2, 18), CFG).reason == "already_posted_today"
+
+
+def test_reconcile_not_live_waits_then_records_failure(st: Store) -> None:
+    cid = approved(st)
+    c = FakeClient()
+    c.fail_after_container = PublishUncertainError("timeout")
+    run_daily(st, c, at(2, 9), CFG)
+    c.fail_after_container = None
+    c.live = None
+    res = run_daily(st, c, at(2, 9, 5), CFG)  # inside the grace period
+    assert res.reason == "publish_pending" and _intent_count(st) == 1
+    res = run_daily(st, c, at(2, 9, 30), CFG)  # grace over: failure recorded, then retry cooldown
+    assert res.reason == "retry_cooldown" and _intent_count(st) == 0
+    [p] = st.list_posts()
+    assert p.status == "failed" and "not confirmed" in (p.error or "")
+    assert st.get_clip(cid).status == "approved"
+    assert run_daily(st, c, at(2, 12), CFG).action == "posted"
+
+
+def test_definite_publish_failure_not_live_is_recorded_once(st: Store) -> None:
+    cid = approved(st)
+    c = FakeClient()
+    c.fail_after_container = BAD_MEDIA  # client already verified it is not live
+    res = run_daily(st, c, at(2, 9), CFG)
+    assert res.action == "failed"
+    assert _intent_count(st) == 0 and [p.status for p in st.list_posts(cid)] == ["failed"]
+
+
+def test_record_failure_after_publish_is_reconciled_next_run(
+    st: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cid = approved(st)
+    c = FakeClient()
+    real = st.record_post
+
+    def boom(*a: object, **k: object) -> object:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(st, "record_post", boom)
+    res = run_daily(st, c, at(2, 9), CFG)
+    assert (res.action, res.reason, res.alert) == ("failed", "record_failed", True)
+    assert _intent_count(st) == 1 and len(c.calls) == 1
+
+    monkeypatch.setattr(st, "record_post", real)
+    c.live = PublishedReel("M1", "C1", "https://ig/1")
+    res = run_daily(st, c, at(2, 9, 5), CFG)
+    assert res.reason == "reconciled" and st.get_clip(cid).status == "posted"
+    assert len(c.calls) == 1  # never published again
+
+
+def test_pull_metrics_insights_unavailable_not_recorded(st: Store) -> None:
+    class Empty(FakeClient):
+        def insights(self, media_id: str) -> Insights:
+            raise InsightsUnavailableError("all rejected")
+
+    post = st.record_post(approved(st), posted_at=at(2, 9), ig_media_id="m")
+    res = pull_metrics(st, Empty(), at(3, 10))
+    assert res.recorded == [] and res.errors[0][0] == post.id
+    assert st.get_metrics(post.id) == []
+    assert pull_metrics(st, FakeClient(), at(3, 11)).recorded == [(post.id, "1d")]  # retried
+
+
+def test_pull_metrics_requires_client_unless_dry_run(st: Store) -> None:
+    with pytest.raises(ValueError):
+        pull_metrics(st, None, at(3, 10))
+    assert pull_metrics(st, None, at(3, 10), dry_run=True).recorded == []

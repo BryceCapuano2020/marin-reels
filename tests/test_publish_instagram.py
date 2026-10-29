@@ -1,4 +1,6 @@
 import json
+import logging
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -8,12 +10,15 @@ import pytest
 
 from marin_reels.publish.config import InstagramConfig
 from marin_reels.publish.instagram import (
+    REELS_METRICS,
     ApiError,
     AuthError,
     Credentials,
+    InsightsUnavailableError,
     InstagramClient,
     InvalidRequestError,
     ProcessingError,
+    PublishUncertainError,
     QuotaExceededError,
     RateLimitError,
     TrialParams,
@@ -39,6 +44,12 @@ class FakeInstagram:
         self.bad_metrics: set[str] = set()
         self.upload_status = 200
         self.permalink_ok = True
+        self.publish_mode = "ok"  # ok | timeout | 503
+        self.goes_live = False  # with an error mode: did Instagram publish anyway?
+        self.live = False
+        self.publish_calls = 0
+        self.media_posts = 0
+        self.recent_media_ok = True
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         self.requests.append(req)
@@ -59,12 +70,32 @@ class FakeInstagram:
         if path.endswith("/refresh_access_token"):
             return httpx.Response(200, json={"access_token": "NEW-TOKEN", "expires_in": 5184000})
         if req.method == "POST" and path.endswith("/17841/media"):
+            self.media_posts += 1
             self.forms["media"] = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
             return httpx.Response(200, json={"id": "C1", "uri": RUPLOAD})
         if req.method == "POST" and path.endswith("/media_publish"):
+            self.publish_calls += 1
             self.forms["publish"] = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
+            if self.publish_mode == "ok" or self.goes_live:
+                self.live = True
+            if self.publish_mode == "timeout":
+                raise httpx.ReadTimeout("slow", request=req)
+            if self.publish_mode == "503":
+                return httpx.Response(503)
             return httpx.Response(200, json={"id": "M1"})
+        if req.method == "GET" and path.endswith("/17841/media"):
+            if not self.recent_media_ok:
+                return httpx.Response(500)
+            row = {
+                "id": "M1",
+                "timestamp": NOW.strftime("%Y-%m-%dT%H:%M:%S+0000"),
+                "caption": self.forms["media"]["caption"],
+                "permalink": "https://ig/reel/M1",
+            }
+            return httpx.Response(200, json={"data": [row] if self.live else []})
         if path.endswith("/C1"):
+            if self.live:
+                return httpx.Response(200, json={"id": "C1", "status_code": "PUBLISHED"})
             code = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
             return httpx.Response(200, json={"id": "C1", "status_code": code, "status": code})
         if path.endswith("/M1"):
@@ -268,3 +299,163 @@ def test_load_credentials(tmp_path: Path) -> None:
 
     with pytest.raises(AuthError):
         load_credentials(tmp_path / "nope.env", None, environ={})
+
+
+def test_container_create_and_publish_are_never_retried(tmp_path: Path, video: Path) -> None:
+    fake = FakeInstagram()
+    fake.publish_mode = "503"
+    client, _ = make(tmp_path, fake)
+    with pytest.raises(ApiError):
+        client.publish_reel(video, "x")
+    assert fake.publish_calls == 1 and fake.media_posts == 1
+
+    fake2 = FakeInstagram()
+    fake2.fail_next = [httpx.Response(503)]  # hits the first request: quota GET (retried)
+    client2, _ = make(tmp_path, fake2)
+    client2.publish_reel(video, "x")  # GET retries are fine
+    # A 5xx on container creation is raised, not retried.
+    fake3 = FakeInstagram()
+    client3, _ = make(tmp_path, fake3)
+    orig = fake3.__call__
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/17841/media"):
+            fake3.media_posts += 1
+            return httpx.Response(502)
+        return orig(req)
+
+    client3._http = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(ApiError):
+        client3.publish_reel(video, "x")
+    assert fake3.media_posts == 1
+
+
+def test_publish_timeout_but_went_live_counts_as_success(tmp_path: Path, video: Path) -> None:
+    fake = FakeInstagram()
+    fake.publish_mode = "timeout"
+    fake.goes_live = True
+    client, _ = make(tmp_path, fake)
+    seen: list[str] = []
+    reel = client.publish_reel(video, "caption!", before_publish=seen.append)
+    assert seen == ["C1"]
+    assert reel.media_id == "M1" and reel.permalink == "https://ig/reel/M1"
+    assert fake.publish_calls == 1  # exactly one media_publish, no retry
+
+
+def test_publish_timeout_not_live_raises(tmp_path: Path, video: Path) -> None:
+    fake = FakeInstagram()
+    fake.publish_mode = "timeout"
+    client, _ = make(tmp_path, fake)
+    with pytest.raises(ApiError, match="network error"):
+        client.publish_reel(video, "x")
+    assert fake.publish_calls == 1
+
+
+def test_publish_timeout_and_liveness_check_fails_is_uncertain(tmp_path: Path, video: Path) -> None:
+    fake = FakeInstagram()
+    fake.publish_mode = "timeout"
+    fake.recent_media_ok = False
+    client, _ = make(tmp_path, fake)
+    with pytest.raises(PublishUncertainError):
+        client.publish_reel(video, "x")
+    assert fake.publish_calls == 1
+
+
+def test_check_published_matches_caption_and_time(tmp_path: Path, video: Path) -> None:
+    fake = FakeInstagram()
+    fake.forms["media"] = {"caption": "cap"}
+    fake.live = True
+    client, _ = make(tmp_path, fake)
+    assert client.check_published("C1", "cap", NOW) is not None  # via recent media match
+    fake.live = False
+    assert client.check_published("C1", "cap", NOW) is None
+    fake.live = True
+    # Same caption but published long before this attempt: not ours.
+    late = client.check_published("C1", "cap", NOW + timedelta(hours=1))
+    assert late is not None and late.media_id is None  # status PUBLISHED, no matching media
+
+
+def test_insights_all_rejected_raises(tmp_path: Path) -> None:
+    fake = FakeInstagram()
+    fake.bad_metrics = set(REELS_METRICS)
+    client, _ = make(tmp_path, fake)
+    with pytest.raises(InsightsUnavailableError):
+        client.insights("M1")
+
+
+def test_token_precedence(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    tok = tmp_path / "ig_token.json"
+    env.write_text("IG_USER_ID=42\nIG_ACCESS_TOKEN=envtok\n")
+    exp = (NOW + timedelta(days=30)).isoformat()
+    tok.write_text(json.dumps({"access_token": "filetok", "expires_at": exp}))
+    os.utime(env, (1000, 1000))
+    os.utime(tok, (2000, 2000))
+    assert load_credentials(env, tok, {}, NOW).access_token == "filetok"  # file newer
+
+    os.utime(env, (3000, 3000))  # .env edited after: a freshly pasted token wins
+    c = load_credentials(env, tok, {}, NOW)
+    assert c.access_token == "envtok" and c.expires_at is None
+
+    os.utime(env, (1000, 1000))
+    tok.write_text(json.dumps({"access_token": "filetok", "expires_at": NOW.isoformat()}))
+    os.utime(tok, (2000, 2000))
+    assert load_credentials(env, tok, {}, NOW).access_token == "envtok"  # file expired
+
+    tok.write_text(json.dumps({"access_token": "filetok", "expires_at": None}))
+    os.utime(tok, (2000, 2000))
+    assert load_credentials(env, tok, {}, NOW).access_token == "filetok"  # unknown expiry ok
+    tok.write_text("{not json")
+    assert load_credentials(env, tok, {}, NOW).access_token == "envtok"
+
+
+def test_refresh_tolerates_save_error_and_young_token_auth_error(tmp_path: Path) -> None:
+    fake = FakeInstagram()
+    client, _ = make(tmp_path, fake, expires_at=NOW + timedelta(days=1))
+    (tmp_path / "data").write_text("a file, so mkdir fails")  # token dir cannot be created
+    assert client.ensure_fresh_token() is True
+    assert client._creds.access_token == "NEW-TOKEN"  # in-memory token still updated
+
+    fake2 = FakeInstagram()
+    fake2.fail_next = [httpx.Response(400, json={"error": {"message": "young", "code": 190}})]
+    client2, _ = make(tmp_path, fake2, expires_at=None)
+    assert client2.ensure_fresh_token() is False
+
+    fake3 = FakeInstagram()
+    fake3.fail_next = [httpx.Response(400, json={"error": {"message": "dead", "code": 190}})]
+    client3, _ = make(tmp_path, fake3, expires_at=NOW - timedelta(days=1))
+    with pytest.raises(AuthError):
+        client3.ensure_fresh_token()
+
+
+def test_save_token_fixes_permissions_of_existing_tmp(tmp_path: Path) -> None:
+    from marin_reels.publish.instagram import save_token
+
+    path = tmp_path / "ig_token.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text("old")
+    tmp.chmod(0o644)
+    save_token(path, Credentials("1", "tok", NOW))
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_token_never_in_logs_or_errors(
+    tmp_path: Path, video: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeInstagram()
+    fake.publish_mode = "timeout"
+    fake.recent_media_ok = False
+    fake.fail_next = [
+        httpx.Response(400, json={"error": {"message": "bad", "code": 190}}),
+    ]
+    client, _ = make(tmp_path, fake)
+    texts: list[str] = []
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(2):  # first: AuthError from fail_next; then the uncertain publish
+            try:
+                client.publish_reel(video, "x")
+            except Exception as exc:  # noqa: BLE001
+                texts += [str(exc), repr(exc), repr(exc.__cause__)]
+    texts.append(caplog.text)
+    texts.append(repr(client._creds))
+    assert texts and not any(TOKEN in t for t in texts)

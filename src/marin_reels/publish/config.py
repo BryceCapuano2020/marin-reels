@@ -46,8 +46,14 @@ class JobConfig:
     """Daily posting job rules (see PLAN.md, "Review, posting and learning")."""
 
     slots: tuple[Slot, ...] = DEFAULT_SLOTS
+    # Calendar days and slot times are in this zone. launchd fires on the Mac's *system* local
+    # time, so keep this equal to the Mac's time zone.
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("America/Los_Angeles"))
-    guard_hours: float = 20.0  # never post within this long of the last post
+    # Guard: at most one successful post per local calendar day, and at least this many hours
+    # since the last successful post (so a late wake can't stack with the next slot).
+    min_gap_hours: float = 12.0
+    reconcile_grace_minutes: float = 10.0  # wait this long on an unconfirmed publish before
+    # giving up on it and recording a failure
     rotation_days: float = 30.0  # rotate slots this long after the first post, then settle
     min_slot_samples: int = 3  # posts with metrics a slot needs before it can win
     slot_metric_bucket: str = "1d"  # which metrics bucket's views decide the best slot

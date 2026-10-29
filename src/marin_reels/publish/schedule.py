@@ -1,7 +1,10 @@
 """launchd integration (macOS): LaunchAgents that fire the post job and the metrics pull.
 
 launchd runs a missed ``StartCalendarInterval`` job when the Mac wakes; combined with the job's
-own 20 h guard that gives "post late rather than never, but never twice".
+own one-post-per-day guard that gives "post late rather than never, but never twice".
+
+Note: ``StartCalendarInterval`` fires on the Mac's *system* local time, while the job's
+slots and "calendar day" use ``JobConfig.tz``; keep the two the same zone.
 
 Two agents are installed: ``<prefix>.daily`` (post job, at each slot time) and
 ``<prefix>.metrics`` (insights pull). Rendering is pure; install/uninstall shell out to
@@ -14,13 +17,14 @@ import os
 import plistlib
 import subprocess
 import sys
+import time as time_mod
 from collections.abc import Callable, Sequence
 from datetime import time
 from pathlib import Path
 
 from marin_reels.publish.config import ScheduleConfig
 
-Runner = Callable[[Sequence[str]], None]
+Runner = Callable[[Sequence[str]], int]  # returns the exit code
 
 DAILY = "daily"
 METRICS = "metrics"
@@ -93,8 +97,15 @@ def render_all(
     }
 
 
-def _run(cmd: Sequence[str]) -> None:
-    subprocess.run(list(cmd), check=False, capture_output=True)
+class LaunchctlError(RuntimeError):
+    """launchctl refused to load an agent."""
+
+
+BOOTSTRAP_ATTEMPTS = 4
+
+
+def _run(cmd: Sequence[str]) -> int:
+    return subprocess.run(list(cmd), check=False, capture_output=True).returncode
 
 
 def install(
@@ -105,8 +116,12 @@ def install(
     agents_dir: Path | None = None,
     runner: Runner = _run,
     uid: int | None = None,
+    sleep: Callable[[float], None] = time_mod.sleep,
 ) -> list[Path]:
-    """Write the plists and (re)load them with launchctl. Returns the plist paths."""
+    """Write the plists and (re)load them with launchctl. Returns the plist paths.
+
+    ``bootout`` is asynchronous, so ``bootstrap`` can briefly fail with "service already loaded";
+    it is retried a few times and :class:`LaunchctlError` is raised if it never succeeds."""
     domain = f"gui/{os.getuid() if uid is None else uid}"
     (home / "out" / "logs").mkdir(parents=True, exist_ok=True)
     (agents_dir or launch_agents_dir()).mkdir(parents=True, exist_ok=True)
@@ -115,7 +130,14 @@ def install(
         path = plist_path(config, kind, agents_dir)
         runner(["launchctl", "bootout", f"{domain}/{label(config, kind)}"])  # ok if not loaded
         path.write_bytes(data)
-        runner(["launchctl", "bootstrap", domain, str(path)])
+        for attempt in range(BOOTSTRAP_ATTEMPTS):
+            rc = runner(["launchctl", "bootstrap", domain, str(path)])
+            if rc == 0:
+                break
+            if attempt < BOOTSTRAP_ATTEMPTS - 1:
+                sleep(1.0 * (attempt + 1))
+        else:
+            raise LaunchctlError(f"launchctl bootstrap {path.name} failed (exit {rc})")
         written.append(path)
     return written
 

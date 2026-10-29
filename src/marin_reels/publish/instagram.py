@@ -63,6 +63,9 @@ RATE_LIMIT_CODES = frozenset({4, 17, 32, 613, 80002, 80006})
 TRANSIENT_CODES = frozenset({1, 2})
 AUTH_CODES = frozenset({102, 190})
 INVALID_PARAM_CODE = 100  # also what the API returns for an unsupported insights metric
+RECENT_MEDIA_PATH = "media"  # GET /{ig-user-id}/media lists the account's recent media
+RECENT_MEDIA_FIELDS = "id,timestamp,caption,permalink"
+LIVENESS_SLACK_MIN = 5  # a matching media may be stamped this much before we started publishing
 RUPLOAD_PATH = "ig-api-upload"  # fallback rupload path when the container has no ``uri``
 
 
@@ -114,6 +117,17 @@ class ProcessingError(InstagramError):
         self.status_code = status_code
 
 
+class PublishUncertainError(InstagramError):
+    """media_publish failed ambiguously and we could not tell whether the Reel went live.
+
+    The container id is already persisted by the caller (``before_publish``); a later run must
+    reconcile it with :meth:`InstagramClient.check_published` before creating a new container."""
+
+
+class InsightsUnavailableError(InstagramError):
+    """The API returned no usable insight values (every metric rejected / empty)."""
+
+
 class InvalidRequestError(InstagramError):
     """Bad input caught before any network call (missing file, caption too long...)."""
 
@@ -135,10 +149,13 @@ def load_credentials(
     env_path: Path | None = None,
     token_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
+    now: datetime | None = None,
 ) -> Credentials:
     """Read ``IG_USER_ID`` / ``IG_ACCESS_TOKEN`` from ``.env`` (and the environment).
 
-    A refreshed token persisted at ``token_path`` wins over ``IG_ACCESS_TOKEN``.
+    A refreshed token persisted at ``token_path`` wins over ``IG_ACCESS_TOKEN``, unless it is
+    expired, or ``.env`` holds a different token and was edited after the token file was written
+    (i.e. Bryce pasted in a fresh token). Raises :class:`AuthError` if credentials are missing.
     """
     values: dict[str, str] = {}
     if env_path is not None and env_path.exists():
@@ -150,9 +167,20 @@ def load_credentials(
     if token_path is not None and token_path.exists():
         try:
             saved = json.loads(token_path.read_text())
-            token = str(saved["access_token"])
-            expires_at = datetime.fromisoformat(saved["expires_at"])
-        except (OSError, ValueError, KeyError) as exc:
+            saved_token = str(saved["access_token"])
+            raw_exp = saved.get("expires_at")
+            saved_exp = datetime.fromisoformat(raw_exp) if isinstance(raw_exp, str) else None
+            stale = saved_exp is not None and saved_exp <= (now or datetime.now(UTC))
+            env_newer = (
+                bool(token)
+                and token != saved_token
+                and env_path is not None
+                and env_path.exists()
+                and env_path.stat().st_mtime > token_path.stat().st_mtime
+            )
+            if not stale and not env_newer:
+                token, expires_at = saved_token, saved_exp
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             log.warning("ignoring unreadable token file %s: %s", token_path, type(exc).__name__)
     if not user_id or not token:
         raise AuthError("IG_USER_ID and IG_ACCESS_TOKEN must be set (see docs/INSTAGRAM_SETUP.md)")
@@ -169,6 +197,7 @@ def save_token(path: Path, creds: Credentials) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o600)  # also fixes a pre-existing tmp file
         json.dump(payload, f)
     tmp.replace(path)
 
@@ -189,7 +218,7 @@ class TrialParams:
 
 @dataclass(frozen=True)
 class PublishedReel:
-    media_id: str
+    media_id: str | None  # None if the container is PUBLISHED but the media could not be found
     container_id: str
     permalink: str | None
 
@@ -262,8 +291,13 @@ class InstagramClient:
         content: bytes | None = None,
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        retry: bool = True,
     ) -> dict[str, Any]:
-        """One API call with retry/backoff; returns the parsed JSON body or raises."""
+        """One API call with retry/backoff; returns the parsed JSON body or raises.
+
+        Pass ``retry=False`` for non-idempotent POSTs (container create, media_publish): a
+        retry after a timeout could create or publish twice."""
+        max_retries = self.config.max_retries if retry else 0
         attempt = 0
         while True:
             try:
@@ -277,7 +311,7 @@ class InstagramClient:
                     timeout=timeout if timeout is not None else self.config.request_timeout_s,
                 )
             except httpx.TransportError as exc:
-                if attempt >= self.config.max_retries:
+                if attempt >= max_retries:
                     raise ApiError(f"network error: {type(exc).__name__}") from None
                 self._backoff(attempt)
                 attempt += 1
@@ -289,7 +323,7 @@ class InstagramClient:
                 except ValueError:
                     raise ApiError("non-JSON response", status=resp.status_code) from None
                 return body if isinstance(body, dict) else {"data": body}
-            if _retryable(err) and attempt < self.config.max_retries:
+            if _retryable(err) and attempt < max_retries:
                 self._backoff(attempt)
                 attempt += 1
                 continue
@@ -304,7 +338,8 @@ class InstagramClient:
         """Refresh the long-lived token if it is close to expiry. Returns True if refreshed.
 
         With an unknown expiry (token straight from .env) one refresh is attempted; if the API
-        refuses (token younger than 24 h) the failure is logged and ignored.
+        refuses (e.g. token younger than 24 h) the failure is logged and ignored. A token that
+        is known to be expired and cannot be refreshed raises.
         """
         exp = self._creds.expires_at
         now = self._clock()
@@ -312,9 +347,7 @@ class InstagramClient:
             return False
         try:
             self.refresh_token()
-        except AuthError:
-            raise
-        except ApiError as exc:
+        except ApiError as exc:  # includes AuthError
             if exp is not None and exp <= now:
                 raise
             log.warning("token refresh failed (%s); continuing with current token", exc)
@@ -336,7 +369,10 @@ class InstagramClient:
             self._creds.user_id, token, self._clock() + timedelta(seconds=expires_in)
         )
         if self._token_path is not None:
-            save_token(self._token_path, self._creds)
+            try:
+                save_token(self._token_path, self._creds)
+            except OSError as exc:
+                log.warning("could not persist refreshed token (%s); using it in memory", exc)
         log.info("refreshed Instagram token; expires %s", self._creds.expires_at)
         return self._creds
 
@@ -362,8 +398,15 @@ class InstagramClient:
         share_to_feed: bool = True,
         thumb_offset_ms: int | None = None,
         trial: TrialParams | None = None,
+        before_publish: Callable[[str], None] | None = None,
     ) -> PublishedReel:
-        """Publish ``video_path`` as a Reel and return its media id and permalink."""
+        """Publish ``video_path`` as a Reel and return its media id and permalink.
+
+        ``before_publish(container_id)`` is called once the container is FINISHED and right
+        before media_publish, so the caller can persist the id. If media_publish fails
+        ambiguously the client checks whether the Reel went live; if it did that counts as
+        success, if it did not the error is raised, and if that cannot be determined
+        :class:`PublishUncertainError` is raised."""
         if not video_path.is_file():
             raise InvalidRequestError(f"video not found: {video_path}")
         if len(caption) > self.config.max_caption_chars:
@@ -381,13 +424,63 @@ class InstagramClient:
         container_id = str(container["id"])
         self._upload(container_id, container.get("uri"), data)
         self._wait_finished(container_id)
-        media = self._request(
-            "POST",
-            f"{self._base}/{self._creds.user_id}/media_publish",
-            data={"creation_id": container_id},
-        )
-        media_id = str(media["id"])
+        if before_publish is not None:
+            before_publish(container_id)
+        started = self._clock()
+        try:
+            media = self._request(
+                "POST",
+                f"{self._base}/{self._creds.user_id}/media_publish",
+                data={"creation_id": container_id},
+                retry=False,
+            )
+            media_id = str(media["id"])
+        except (ApiError, KeyError) as exc:
+            if isinstance(exc, AuthError):
+                raise
+            live = self._live_or_uncertain(container_id, caption, started, exc)
+            if live is None:
+                raise
+            return live
         return PublishedReel(media_id, container_id, self._permalink_or_none(media_id))
+
+    def _live_or_uncertain(
+        self, container_id: str, caption: str, since: datetime, cause: Exception
+    ) -> PublishedReel | None:
+        """After an ambiguous media_publish failure: the live Reel, None if it is not live,
+        or PublishUncertainError if we cannot tell."""
+        try:
+            return self.check_published(container_id, caption, since)
+        except InstagramError as check_exc:
+            raise PublishUncertainError(
+                f"media_publish failed ({cause}) and liveness check failed ({check_exc})"
+            ) from None
+
+    def check_published(
+        self, container_id: str, caption: str, since: datetime
+    ) -> PublishedReel | None:
+        """Did this container go live? True if its status is PUBLISHED, or a recent media item
+        has the same caption and was created at/after ``since`` (minus slack)."""
+        status = self._request(
+            "GET", f"{self._base}/{container_id}", params={"fields": "status_code"}
+        ).get("status_code")
+        rows = self._request(
+            "GET",
+            f"{self._base}/{self._creds.user_id}/{RECENT_MEDIA_PATH}",
+            params={"fields": RECENT_MEDIA_FIELDS, "limit": "5"},
+        ).get("data", [])
+        floor = since - timedelta(minutes=LIVENESS_SLACK_MIN)
+        match: Mapping[str, Any] | None = None
+        for row in rows:
+            ts = _parse_ts(row.get("timestamp"))
+            if row.get("caption", "") == caption and ts is not None and ts >= floor:
+                match = row
+                break
+        if status != STATUS_PUBLISHED and match is None:
+            return None
+        media_id = str(match["id"]) if match and "id" in match else None
+        link = match.get("permalink") if match else None
+        return PublishedReel(media_id, container_id, link if isinstance(link, str) else None)
 
     def _create_container(
         self,
@@ -406,7 +499,9 @@ class InstagramClient:
             form["thumb_offset"] = str(thumb_offset_ms)
         if trial is not None:
             form["trial_params"] = json.dumps({"graduation_strategy": trial.graduation_strategy})
-        body = self._request("POST", f"{self._base}/{self._creds.user_id}/media", data=form)
+        body = self._request(
+            "POST", f"{self._base}/{self._creds.user_id}/media", data=form, retry=False
+        )
         if "id" not in body:
             raise ApiError("container response had no id")
         return body
@@ -482,6 +577,8 @@ class InstagramClient:
         try:
             raw = self._request("GET", url, params={"metric": ",".join(metrics)})
             values = _insight_values(raw)
+            if not values:
+                raise InsightsUnavailableError("insights response had no values")
             return Insights(values, raw, ())
         except ApiError as exc:
             if exc.code != INVALID_PARAM_CODE:
@@ -500,6 +597,8 @@ class InstagramClient:
                 continue
             values.update(_insight_values(one))
             rows.extend(one.get("data", []))
+        if not values:
+            raise InsightsUnavailableError(f"every insight metric was rejected: {rejected}")
         return Insights(values, {"data": rows, "rejected_metrics": rejected}, tuple(rejected))
 
 
@@ -542,3 +641,13 @@ def _retryable(err: ApiError) -> bool:
         or (err.status is not None and err.status >= 500)
         or err.code in TRANSIENT_CODES
     )
+
+
+def _parse_ts(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)

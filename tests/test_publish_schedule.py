@@ -3,8 +3,11 @@ from collections.abc import Sequence
 from datetime import time
 from pathlib import Path
 
+import pytest
+
 from marin_reels.publish.config import ScheduleConfig
 from marin_reels.publish.schedule import (
+    LaunchctlError,
     install,
     label,
     plist_path,
@@ -51,8 +54,9 @@ def test_render_all_has_post_and_metrics(tmp_path: Path) -> None:
 def test_install_and_uninstall_use_runner(tmp_path: Path) -> None:
     cmds: list[list[str]] = []
 
-    def runner(cmd: Sequence[str]) -> None:
+    def runner(cmd: Sequence[str]) -> int:
         cmds.append(list(cmd))
+        return 0
 
     agents = tmp_path / "LaunchAgents"
     paths = install(
@@ -68,3 +72,31 @@ def test_install_and_uninstall_use_runner(tmp_path: Path) -> None:
     removed = uninstall(CFG, agents_dir=agents, runner=runner, uid=501)
     assert removed == paths and not any(p.exists() for p in paths)
     assert all(c[1] == "bootout" for c in cmds) and len(cmds) == 2
+
+
+def test_bootstrap_retried_then_succeeds(tmp_path: Path) -> None:
+    calls = {"bootstrap": 0}
+    sleeps: list[float] = []
+
+    def runner(cmd: Sequence[str]) -> int:
+        if cmd[1] == "bootstrap":
+            calls["bootstrap"] += 1
+            return 5 if calls["bootstrap"] <= 2 else 0  # first two attempts race with bootout
+        return 0
+
+    install(
+        CFG, tmp_path, executable=Path("/x"), agents_dir=tmp_path / "la", runner=runner,
+        uid=1, sleep=sleeps.append,
+    )  # fmt: skip
+    assert calls["bootstrap"] == 4 and len(sleeps) == 2  # 3 tries for daily, 1 for metrics
+
+
+def test_bootstrap_final_failure_raises(tmp_path: Path) -> None:
+    def runner(cmd: Sequence[str]) -> int:
+        return 5 if cmd[1] == "bootstrap" else 0
+
+    with pytest.raises(LaunchctlError):
+        install(
+            CFG, tmp_path, executable=Path("/x"), agents_dir=tmp_path / "la", runner=runner,
+            uid=1, sleep=lambda _: None,
+        )  # fmt: skip

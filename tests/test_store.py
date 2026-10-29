@@ -64,13 +64,14 @@ def test_migrations_upgrade_and_reject_newer(
 ) -> None:
     path = tmp_path / "x.db"
     open_store(path).add_ride(Ride(id="r", folder="f"))
+    base = len(store_mod.MIGRATIONS)
     monkeypatch.setattr(
         store_mod,
         "MIGRATIONS",
         [*store_mod.MIGRATIONS, "ALTER TABLE rides ADD COLUMN extra TEXT;\nCREATE TABLE t2 (x)"],
     )
     st = open_store(path)
-    assert st.schema_version == 2
+    assert st.schema_version == base + 1
     assert st._conn.execute("SELECT extra FROM rides").fetchone()[0] is None
     st.close()
     monkeypatch.undo()
@@ -88,7 +89,7 @@ def test_failed_migration_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyP
         open_store(path)
     monkeypatch.undo()
     st = open_store(path)
-    assert st.schema_version == 1
+    assert st.schema_version == len(store_mod.MIGRATIONS)
     assert st._conn.execute("SELECT name FROM sqlite_master WHERE name='ok'").fetchone() is None
 
 
@@ -376,3 +377,19 @@ def test_metrics_window_and_naive(st: Store) -> None:
     assert st.posts_needing_metrics(T0 + timedelta(days=11)) == []
     with pytest.raises(ValueError, match="naive"):
         st.posts_needing_metrics(datetime(2026, 11, 1))
+
+
+def test_publish_intents(st: Store) -> None:
+    rid, _ = seeded(st)
+    clip = st.add_clip(rid, caption_draft="cap")
+    assert st.pending_publishes() == []
+    it = st.begin_publish(clip.id, "C1", "cap", started_at=T0, slot="lunch", is_trial=True)
+    [got] = st.pending_publishes()
+    assert got == it
+    assert (got.container_id, got.caption, got.slot, got.is_trial, got.started_at) == (
+        "C1", "cap", "lunch", True, T0,
+    )  # fmt: skip
+    st.resolve_publish(it.id)
+    assert st.pending_publishes() == []
+    with pytest.raises(KeyError):
+        st.begin_publish(999, "C2", "x", started_at=T0)

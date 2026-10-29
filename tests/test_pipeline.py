@@ -9,6 +9,7 @@ from marin_reels import pipeline
 from marin_reels.captions import FakeCaptionWriter
 from marin_reels.fit import FitRide, RideMetadata, records_to_frame
 from marin_reels.ingest import WatchConfig, Watcher
+from marin_reels.overlays import render_overlay_track
 from marin_reels.pipeline import (
     PipelineConfig,
     PipelineError,
@@ -17,7 +18,7 @@ from marin_reels.pipeline import (
     select_candidates,
     trim_path,
 )
-from marin_reels.render import CameraKeyframe, RenderConfig, probe
+from marin_reels.render import CameraKeyframe, ClipSpec, RenderConfig, probe, render_clip
 from marin_reels.scoring import FakeScorer
 from marin_reels.store import Store, open_store
 from marin_reels.sync import ffmpeg_available
@@ -197,7 +198,7 @@ def test_end_to_end(tmp_path: Path, store: Store, video: Path) -> None:
         f = clip.features
         assert set(f) == {
             "content_type", "kind", "overlays", "camera_path", "face_share", "spot",
-            "scores", "trial", "flags", "audio", "source", "sync",
+            "scores", "trial", "flags", "audio", "source", "sync", "moment",
         }  # fmt: skip
         assert f["content_type"] == "descent" and f["kind"] == "fast_descent"
         assert set(f["camera_path"]) == {"road_share", "rider_share", "scenery_share", "moves"}
@@ -315,3 +316,183 @@ def test_watcher_waits_for_stable_folder(tmp_path: Path, store: Store) -> None:
     assert [r.ride_id for r in done] == ["ride-w"]
     now[0] = 200
     assert w.poll_once() == []  # already processed
+
+
+# ---- review fixes ----
+
+
+def test_trim_path_keeps_pan_without_interior_keyframes() -> None:
+    out = trim_path([kf(0, 0), kf(10, 90)], 0.0, 10.0)
+    assert [k.t_s for k in out] == [0.0, 10.0]
+    assert out[-1].yaw_deg == pytest.approx(90.0)
+
+
+def test_resolve_offsets(tmp_path: Path) -> None:
+    vids = [tmp_path / "a.mp4", tmp_path / "b.mp4"]
+    assert pipeline.resolve_offsets(vids, []) is None
+    assert pipeline.resolve_offsets(vids, ["1", "2.5"]) == {"a.mp4": 1.0, "b.mp4": 2.5}
+    assert pipeline.resolve_offsets(vids, ["b.mp4=3"]) == {"b.mp4": 3.0}
+    assert pipeline.resolve_offsets(vids[:1], ["4"]) == {"a.mp4": 4.0}
+    with pytest.raises(PipelineError, match="one --offset per video"):
+        pipeline.resolve_offsets(vids, ["1"])
+    with pytest.raises(PipelineError, match="unknown video"):
+        pipeline.resolve_offsets(vids, ["c.mp4=1"])
+    with pytest.raises(PipelineError, match="bad --offset"):
+        pipeline.resolve_offsets(vids, ["x"])
+
+
+@pytest.fixture(scope="module")
+def early_video(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # camera clock 10 s early: metadata says the video started 10 s before it really did
+    return build_video(
+        tmp_path_factory.mktemp("early") / "early.mp4", T0 + timedelta(seconds=TRUE_START_S - 10)
+    )
+
+
+def test_nonzero_offset_window_alignment(
+    tmp_path: Path, store: Store, early_video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = make_folder(tmp_path, "ride-o", early_video)
+    overlay_calls: list[tuple[datetime, datetime]] = []
+    specs: list[ClipSpec] = []
+    real_overlay, real_render = render_overlay_track, render_clip
+
+    def overlay(ride: FitRide, start: datetime, end: datetime, *a: object, **k: object) -> Path:
+        overlay_calls.append((start, end))
+        return real_overlay(ride, start, end, *a, **k)  # type: ignore[arg-type]
+
+    def render(spec: ClipSpec) -> Path:
+        specs.append(spec)
+        return real_render(spec)
+
+    monkeypatch.setattr(pipeline, "render_overlay_track", overlay)
+    monkeypatch.setattr(pipeline, "render_clip", render)
+    res = run(folder, store, cfg(tmp_path, clips_per_ride=2), scorer=None)
+    assert res.status == "processed", res.notes
+    assert len(res.clips) == len(specs) == len(overlay_calls) == 2
+    true_start = T0 + timedelta(seconds=TRUE_START_S)
+    for clip, spec, (o_start, o_end) in zip(res.clips, specs, overlay_calls, strict=True):
+        assert clip.features["sync"]["offset_s"] == pytest.approx(10.0, abs=1.0)
+        m = store.get_moment(clip.moment_id or 0)
+        expected = max((m.start - true_start).total_seconds(), 0.0)
+        assert spec.source_start_s == pytest.approx(expected, abs=0.5)
+        # overlay covers exactly the rendered window, in fit time
+        assert (o_end - o_start).total_seconds() == pytest.approx(spec.duration_s, abs=0.01)
+        assert (o_start - true_start).total_seconds() == pytest.approx(spec.source_start_s, abs=0.5)
+
+
+def test_force_keeps_posted_clip_features(tmp_path: Path, store: Store, video: Path) -> None:
+    folder = make_folder(tmp_path, "ride-p", video)
+    config = cfg(tmp_path, clips_per_ride=1)
+    first = run(folder, store, config)
+    clip = first.clips[0]
+    assert clip.features["moment"]["kind"] == "fast_descent"
+    store.approve(clip.id)
+    store.set_clip_status(clip.id, "posted")
+    # an older clip without the snapshot (pre-fix data) gets one on --force
+    store._conn.execute(
+        "UPDATE clips SET features_json=json_remove(features_json, '$.moment') WHERE id=?",
+        (clip.id,),
+    )
+    run(folder, store, config, force=True)
+    kept = store.get_clip(clip.id)
+    assert kept.status == "posted" and kept.moment_id is None
+    assert kept.features["moment"]["kind"] == "fast_descent"
+    assert kept.features["content_type"] == "descent"
+    from marin_reels.learning.features import extract_for_clip
+
+    assert extract_for_clip(store, kept).content_type == "descent"
+
+
+def test_dry_run_message_and_no_db(tmp_path: Path, store: Store) -> None:
+    folder = make_folder(tmp_path, "ride-q", None)
+    res = run(folder, store, cfg(tmp_path), dry_run=True)
+    assert "stored" not in res.message and "nothing written" in res.message
+
+
+# ---- watcher: late video, crashes, stale rows ----
+
+
+def make_watcher(tmp_path: Path, store: Store, now: list[float], **kw: float) -> Watcher:
+    return Watcher(
+        tmp_path / "rides",
+        store,
+        cfg(tmp_path, clips_per_ride=1),
+        None,
+        FakeCaptionWriter(),
+        WatchConfig(poll_s=1, stable_s=30, **kw),
+        clock=lambda: now[0],
+    )
+
+
+def settle(w: Watcher, now: list[float]) -> list[pipeline.RideResult]:
+    """Poll until the folder has been stable long enough, returning the last poll's results."""
+    out: list[pipeline.RideResult] = []
+    for _ in range(3):
+        now[0] += 40
+        out = w.poll_once() or out
+    return out
+
+
+def test_watcher_reprocesses_when_video_arrives_late(
+    tmp_path: Path, store: Store, video: Path
+) -> None:
+    folder = make_folder(tmp_path, "ride-late", None)
+    now = [0.0]
+    w = make_watcher(tmp_path, store, now)
+    done = settle(w, now)
+    assert [r.status for r in done] == ["no_footage"]
+    assert settle(w, now) == []  # unchanged folder: left alone
+    # video is still being copied: hidden temp file counts as "still changing"
+    (folder / ".export.mp4.part").write_bytes(b"partial")
+    now[0] += 40
+    assert w.poll_once() == []
+    shutil.copy(video, folder / "export.mp4")
+    (folder / ".export.mp4.part").unlink()
+    done = settle(w, now)
+    assert [r.status for r in done] == ["processed"]
+    assert len(done[0].clips) == 1
+    assert settle(w, now) == []  # processed rides are final
+
+
+def test_watcher_survives_crash_and_backs_off(
+    tmp_path: Path, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_folder(tmp_path, "ride-x", None)
+    make_folder(tmp_path, "ride-y", None)
+    calls: list[str] = []
+    real = pipeline.process_ride
+
+    def flaky(folder: Path, *a: object, **k: object) -> pipeline.RideResult:
+        calls.append(folder.name)
+        if folder.name == "ride-x":
+            raise RuntimeError("boom")
+        return real(folder, *a, **k)  # type: ignore[arg-type]
+
+    from marin_reels import ingest as ingest_mod
+
+    monkeypatch.setattr(ingest_mod, "process_ride", flaky)
+    now = [0.0]
+    w = make_watcher(tmp_path, store, now)
+    done = settle(w, now)
+    assert [r.ride_id for r in done] == ["ride-y"]  # y processed despite x raising
+    assert calls.count("ride-x") == 1
+    now[0] += 600
+    w.poll_once()
+    assert calls.count("ride-x") == 1  # backing off
+    now[0] += 4000
+    w.poll_once()
+    assert calls.count("ride-x") == 2  # retried after the backoff
+
+
+def test_watcher_redoes_stale_new_ride(tmp_path: Path, store: Store) -> None:
+    from marin_reels.store import Ride
+
+    make_folder(tmp_path, "ride-z", None)
+    store.add_ride(Ride("ride-z", "ride-z", status="new"))  # a crashed earlier run
+    now = [0.0]
+    fresh = make_watcher(tmp_path, store, now)  # default grace: 1 h
+    assert settle(fresh, now) == []
+    stale = make_watcher(tmp_path, store, now, stale_new_s=0.0)
+    done = settle(stale, now)
+    assert [r.status for r in done] == ["no_footage"]

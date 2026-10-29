@@ -2,8 +2,7 @@
 
 Run ``marin-reels watch`` in a terminal (or under launchd later). A folder is processed when it
 holds a ``.fit`` file, every file's size has been unchanged for ``stable_s`` seconds, and the
-ride has no store row yet (rides that ended up ``needs_sync`` are not retried automatically;
-re-run ``ingest`` with ``--offset``).
+ride is new or incomplete (see :class:`Watcher`).
 """
 
 from __future__ import annotations
@@ -15,9 +14,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from marin_reels.captions import CaptionWriter
-from marin_reels.pipeline import PipelineConfig, PipelineError, RideResult, process_ride
+from marin_reels.pipeline import (
+    STATUS_NEEDS_SYNC,
+    STATUS_NO_FOOTAGE,
+    PipelineConfig,
+    RideResult,
+    process_ride,
+)
+from marin_reels.pipeline import folder_signature as pipeline_signature
 from marin_reels.scoring import Scorer
-from marin_reels.store import Store
+from marin_reels.store import Ride, Store, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -25,25 +31,28 @@ log = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class WatchConfig:
     poll_s: float = 10.0
-    stable_s: float = 30.0
+    stable_s: float = 30.0  # file sizes and mtimes unchanged for this long
+    retry_failed_s: float = 3600.0  # back off this long after a ride raised
+    stale_new_s: float = 3600.0  # a ride stuck in `new` this long is a crashed run: redo it
 
 
-def folder_signature(folder: Path) -> tuple[tuple[str, int], ...]:
-    return tuple(
-        sorted(
-            (p.name, p.stat().st_size)
-            for p in folder.iterdir()
-            if p.is_file() and not p.name.startswith(".")
-        )
-    )
-
-
-def known_ride_ids(store: Store) -> set[str]:
-    return {r.id for r in store.list_rides()}
+def folder_signature(folder: Path) -> tuple[tuple[str, int, int], ...]:
+    """(name, size, mtime) of every file, hidden/partial-copy files included."""
+    out = []
+    for p in sorted(folder.iterdir()):
+        if p.is_file():
+            st = p.stat()
+            out.append((p.name, st.st_size, st.st_mtime_ns))
+    return tuple(out)
 
 
 class Watcher:
-    """Stateful poller; ``poll_once`` is the testable step."""
+    """Stateful poller; ``poll_once`` is the testable step.
+
+    A ride is (re)processed when it has no store row; when it is ``no_footage`` or
+    ``needs_sync`` and the folder's files differ from those it was processed with (e.g. the
+    video arrived after the .fit); or when it is stuck in ``new`` (a crashed run).
+    """
 
     def __init__(
         self,
@@ -62,18 +71,30 @@ class Watcher:
         self.caption_writer = caption_writer
         self.watch = watch or WatchConfig()
         self._clock = clock
-        self._seen: dict[str, tuple[tuple[tuple[str, int], ...], float]] = {}
-        self._failed: set[str] = set()
+        self._seen: dict[str, tuple[tuple[tuple[str, int, int], ...], float]] = {}
+        self._retry_at: dict[str, float] = {}
+
+    def _needs_processing(self, folder: Path, ride: Ride | None) -> bool:
+        if ride is None:
+            return True
+        if ride.status in ("new", "processing"):
+            age = (utcnow() - (ride.updated_at or utcnow())).total_seconds()
+            return age >= self.watch.stale_new_s
+        if ride.status in (STATUS_NO_FOOTAGE, STATUS_NEEDS_SYNC):
+            ingest = ride.summary.get("ingest")
+            done = ingest.get("signature") if isinstance(ingest, dict) else None
+            return done != [list(x) for x in pipeline_signature(folder)]
+        return False
 
     def poll_once(self) -> list[RideResult]:
         results: list[RideResult] = []
         if not self.rides_dir.is_dir():
             return results
-        done = known_ride_ids(self.store)
+        rides = {r.id: r for r in self.store.list_rides()}
         now = self._clock()
         for folder in sorted(p for p in self.rides_dir.iterdir() if p.is_dir()):
             rid = folder.name
-            if rid in done or rid in self._failed or rid.startswith("."):
+            if rid.startswith(".") or self._retry_at.get(rid, 0.0) > now:
                 continue
             if not any(f.suffix.lower() == ".fit" for f in folder.iterdir()):
                 continue
@@ -84,6 +105,8 @@ class Watcher:
                 continue
             if now - prev[1] < self.watch.stable_s:
                 continue
+            if not self._needs_processing(folder, rides.get(rid)):
+                continue
             try:
                 res = process_ride(
                     folder,
@@ -92,9 +115,11 @@ class Watcher:
                     scorer=self.scorer,
                     caption_writer=self.caption_writer,
                 )
-            except PipelineError as exc:
-                log.error("%s: %s", rid, exc)
-                self._failed.add(rid)
+            except Exception:
+                log.exception(
+                    "%s: processing failed; retrying in %.0f s", rid, self.watch.retry_failed_s
+                )
+                self._retry_at[rid] = now + self.watch.retry_failed_s
                 continue
             log.info(res.message)
             results.append(res)

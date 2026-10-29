@@ -18,7 +18,7 @@ import logging
 import math
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -292,7 +292,7 @@ def trim_path(
     inner = [replace(k, t_s=k.t_s - start_s) for k in kf if start_s < k.t_s < end_s]
     first = replace(interpolate_camera(kf, start_s), t_s=0.0)
     keyframes = [first, *inner]
-    if inner and end_s - start_s > inner[-1].t_s + 1e-6:
+    if end_s - start_s > keyframes[-1].t_s + 1e-6:
         keyframes.append(replace(interpolate_camera(kf, end_s), t_s=end_s - start_s))
     return tuple(keyframes)
 
@@ -342,6 +342,34 @@ def make_thumbnail(clip_path: Path, at_s: float, out: Path, quality: int = 3) ->
     return out
 
 
+def moment_snapshot(kind: str, tags: Any, spot: str | None, score: float) -> dict[str, Any]:
+    return {"kind": kind, "tags": dict(tags), "spot": spot, "score": round(score, 4)}
+
+
+def snapshot_moments(store: Store, ride_id: str) -> None:
+    """Copy each clip's moment data into its features, before the moment rows are replaced
+    (``add_moments`` deletes them and the FK nulls ``clips.moment_id``)."""
+    for clip in store.list_clips(ride_id=ride_id):
+        if "moment" in clip.features or clip.moment_id is None:
+            continue
+        try:
+            row = store.get_moment(clip.moment_id)
+        except KeyError:
+            continue
+        snap = moment_snapshot(row.kind, row.tags, row.spot, row.score)
+        store.update_clip_features(clip.id, {"moment": snap})
+
+
+def folder_signature(folder: Path, include_hidden: bool = False) -> list[list[Any]]:
+    """``[name, size, mtime_ns]`` per file: what a ride folder looked like when processed."""
+    out: list[list[Any]] = []
+    for p in sorted(folder.iterdir()):
+        if p.is_file() and (include_hidden or not p.name.startswith(".")):
+            st = p.stat()
+            out.append([p.name, st.st_size, st.st_mtime_ns])
+    return out
+
+
 def archive_clips(store: Store, ride_id: str) -> int:
     """Reject the ride's old clips with a note (posted clips are left alone)."""
     n = 0
@@ -354,15 +382,61 @@ def archive_clips(store: Store, ride_id: str) -> int:
     return n
 
 
+Offsets = float | Mapping[str, float] | None  # one value for every video, or by file name
+
+
+def resolve_offsets(videos: Sequence[Path], specs: Sequence[str]) -> dict[str, float] | None:
+    """Turn repeated ``--offset`` values into ``{file name: seconds}``.
+
+    Each spec is ``NAME=SECONDS`` or a bare ``SECONDS``; bare values are positional (sorted
+    filename order) and must then be given once per video. One bare value with several videos is
+    ambiguous and rejected.
+    """
+    if not specs:
+        return None
+    named: dict[str, float] = {}
+    bare: list[float] = []
+    for spec in specs:
+        name, sep, val = spec.rpartition("=")
+        try:
+            secs = float(val)
+        except ValueError:
+            raise PipelineError(
+                f"bad --offset {spec!r}: expected SECONDS or NAME=SECONDS"
+            ) from None
+        if sep:
+            if name not in {v.name for v in videos}:
+                raise PipelineError(f"--offset names unknown video {name!r}")
+            named[name] = secs
+        else:
+            bare.append(secs)
+    if bare:
+        if len(bare) != len(videos):
+            raise PipelineError(
+                f"{len(videos)} video(s) but {len(bare)} bare --offset value(s): "
+                "pass one --offset per video (sorted filename order) or --offset NAME=SECONDS"
+            )
+        named.update(
+            {v.name: secs for v, secs in zip(videos, bare, strict=True) if v.name not in named}
+        )
+    return named
+
+
 def build_sources(
     videos: Sequence[Path],
     ride: FitRide,
     config: PipelineConfig,
-    manual_offset_s: float | None,
+    manual_offset_s: Offsets,
     notes: list[str],
 ) -> tuple[list[SyncResult], list[_Source]]:
     """Sync every video; the trusted ones (confidence >= threshold) become sources."""
-    manual = None if manual_offset_s is None else [manual_offset_s] * len(videos)
+    manual: list[float | None] | None
+    if manual_offset_s is None:
+        manual = None
+    elif isinstance(manual_offset_s, Mapping):
+        manual = [manual_offset_s.get(v.name) for v in videos]
+    else:
+        manual = [manual_offset_s] * len(videos)
     syncs = estimate_offsets(
         [VideoSegment(v) for v in videos], ride, config.sync, manual_offsets_s=manual
     )
@@ -388,7 +462,7 @@ def render_moment(
     index: int,
     out: Path,
     config: PipelineConfig,
-    manual_offset_s: float | None = None,
+    manual_offset_s: Offsets = None,
 ) -> Path:
     """One-off render of moment ``index`` (default director, no scoring, nothing stored)."""
     fit_path, videos = find_inputs(ride_dir)
@@ -444,7 +518,7 @@ def process_ride(
     caption_writer: CaptionWriter,
     dry_run: bool = False,
     force: bool = False,
-    manual_offset_s: float | None = None,
+    manual_offset_s: Offsets = None,
 ) -> RideResult:
     """Run one ride folder through the pipeline (see the module docstring)."""
     ride_dir = Path(ride_dir)
@@ -466,6 +540,7 @@ def process_ride(
     moments = find_moments(ride, config.moments)
     result = RideResult(ride_id, STATUS_PROCESSED, moments=len(moments))
     summary = _clean(asdict(summarize(ride)))
+    summary["ingest"] = {"signature": folder_signature(ride_dir)}
     start_utc = ride.metadata.start_time
     if start_utc is None and not ride.data.empty:
         start_utc = ride.data["timestamp"].iloc[0].to_pydatetime()
@@ -488,6 +563,7 @@ def process_ride(
     moment_ids: list[int] = []
     if not dry_run:
         if existing and force:
+            snapshot_moments(store, ride_id)
             archived = archive_clips(store, ride_id)
             result.notes.append(f"archived {archived} old clip(s)")
         save_ride("new")
@@ -496,9 +572,11 @@ def process_ride(
     if not videos:
         save_ride(STATUS_NO_FOOTAGE)
         result.status = STATUS_NO_FOOTAGE if not dry_run else "dry_run"
+        stored = "found" if dry_run else "stored ride and"
         result.message = (
-            f"{ride_id}: no footage - stored ride and {len(moments)} moment(s); "
-            "add a stabilized video export to the folder and re-run"
+            f"{ride_id}: no footage - {stored} {len(moments)} moment(s)"
+            + ("; nothing written" if dry_run else "")
+            + "; add a stabilized video export to the folder and re-run"
         )
         return result
 
@@ -731,6 +809,7 @@ def _render_candidates(
             "spot": m.spot,
             "scores": scores,
             "trial": False,
+            "moment": moment_snapshot(m.kind, m.tags, m.spot, m.score),
             "flags": flags,
             "audio": {"wind_ratio": round(ratio, 4)},
             "source": {

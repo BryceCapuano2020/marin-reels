@@ -22,6 +22,7 @@ from marin_reels.pipeline import (
     find_inputs,
     process_ride,
     render_moment,
+    resolve_offsets,
 )
 from marin_reels.publish.job import ReelPublisher
 from marin_reels.store import Store, open_store
@@ -73,15 +74,17 @@ def _print_result(res: RideResult) -> None:
 
 
 def _cmd_ingest(args: argparse.Namespace, paths: Paths, store: Store) -> int:
+    ride_dir = _ride_dir(args.ride_dir, paths)
+    _fit, videos = find_inputs(ride_dir)
     res = process_ride(
-        _ride_dir(args.ride_dir, paths),
+        ride_dir,
         store,
         _config(paths),
         scorer=default_scorer(args.fake_ai),
         caption_writer=default_caption_writer(args.fake_ai),
         dry_run=args.dry_run,
         force=args.force,
-        manual_offset_s=args.offset,
+        manual_offset_s=resolve_offsets(videos, args.offset),
     )
     _print_result(res)
     return 1 if res.status == "needs_sync" else 0
@@ -130,7 +133,9 @@ def _cmd_sync(args: argparse.Namespace, paths: Paths, store: Store) -> int:
 def _cmd_render_moment(args: argparse.Namespace, paths: Paths, store: Store) -> int:
     ride_dir = _ride_dir(args.ride_dir, paths)
     out = args.out or paths.out / ride_dir.name / f"moment_{args.moment:02d}.mp4"
-    done = render_moment(ride_dir, args.moment, out, _config(paths), args.offset)
+    _fit, videos = find_inputs(ride_dir)
+    offsets = resolve_offsets(videos, args.offset)
+    done = render_moment(ride_dir, args.moment, out, _config(paths), offsets)
     print(f"rendered {done}")
     return 0
 
@@ -186,6 +191,25 @@ def _cmd_pull_metrics(args: argparse.Namespace, paths: Paths, store: Store) -> i
     return 1 if res.errors else 0
 
 
+def _cmd_weekly(args: argparse.Namespace, paths: Paths, store: Store) -> int:
+    from marin_reels.learning import LearningConfig, run_weekly
+
+    res = run_weekly(
+        store, datetime.now(UTC), paths.out / "reports", LearningConfig(), dry_run=args.dry_run
+    )
+    rep = res.report
+    verb = "would write" if args.dry_run else "wrote"
+    print(f"{verb} {res.markdown_path}")
+    print(f"{verb} {res.html_path}")
+    print(
+        f"{len(rep.posts_this_week)} post(s) this week, {rep.total_posts} in total, "
+        f"{rep.queue_depth} clip(s) queued. {res.tune.reason} "
+        f"{len(res.reranked)} clip(s) reranked."
+        + (f" Suggestions: {' '.join(rep.suggestions)}" if rep.suggestions else "")
+    )
+    return 0
+
+
 def _cmd_schedule(args: argparse.Namespace, paths: Paths, store: Store) -> int:
     from marin_reels.publish import schedule
     from marin_reels.publish.config import ScheduleConfig
@@ -216,7 +240,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ingest = sub.add_parser("ingest", help="process a ride folder into queued clips")
     ingest.add_argument("ride_dir", type=Path, help="ride folder (or ride id under rides/)")
     ingest.add_argument("--fake-ai", action="store_true", help="use the fake scorer (no Gemini)")
-    ingest.add_argument("--offset", type=float, help="manual sync offset in seconds")
+    ingest.add_argument(
+        "--offset",
+        action="append",
+        default=[],
+        metavar="[NAME=]SECONDS",
+        help="manual sync offset; once per video (sorted order) or NAME=SECONDS",
+    )
     ingest.add_argument("--force", action="store_true", help="rebuild clips (archives old ones)")
     ingest.add_argument("--dry-run", action="store_true", help="plan only; write nothing")
 
@@ -230,7 +260,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rm.add_argument("ride_dir", type=Path)
     rm.add_argument("--moment", type=int, required=True, help="moment index (see `moments`)")
     rm.add_argument("--out", type=Path)
-    rm.add_argument("--offset", type=float, help="manual sync offset in seconds")
+    rm.add_argument("--offset", action="append", default=[], metavar="[NAME=]SECONDS")
 
     review = sub.add_parser("review", help="serve the review page on 127.0.0.1")
     review.add_argument("--port", type=int, default=8765)
@@ -241,6 +271,9 @@ def _build_parser() -> argparse.ArgumentParser:
     post.add_argument("--dry-run", action="store_true")
     pm = sub.add_parser("pull-metrics", help="pull Instagram insights for posted clips")
     pm.add_argument("--dry-run", action="store_true")
+
+    weekly = sub.add_parser("weekly", help="retune weights, rerank the queue, write the report")
+    weekly.add_argument("--dry-run", action="store_true", help="compute and print; save nothing")
 
     sched = sub.add_parser("schedule", help="manage the launchd agents")
     sched.add_argument("action", choices=["install", "uninstall", "show"])
@@ -256,6 +289,7 @@ _STORE_COMMANDS = {
     "queue": _cmd_queue,
     "post": _cmd_post,
     "pull-metrics": _cmd_pull_metrics,
+    "weekly": _cmd_weekly,
     "schedule": _cmd_schedule,
 }
 
@@ -286,7 +320,9 @@ def main(argv: list[str] | None = None) -> int:
     gemini.load_env()
     paths = default_paths()
     try:
-        store = open_store(paths.db)
+        # a dry-run ingest on a fresh install must not create the database
+        fresh_dry = args.command == "ingest" and args.dry_run and not paths.db.exists()
+        store = open_store(":memory:" if fresh_dry else paths.db)
         try:
             return handler(args, paths, store)
         finally:

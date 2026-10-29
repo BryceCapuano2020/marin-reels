@@ -74,3 +74,6 @@ class ScheduleConfig:
     label_prefix: str = "com.marinreels"
     post_args: tuple[str, ...] = ("post",)  # marin-reels subcommand + args
     metrics_args: tuple[str, ...] = ("pull-metrics",)
+    weekly_time: time = time(19, 0)  # Sunday evening: retune weights + weekly report
+    weekly_weekday: int = 0  # launchd Weekday: 0 or 7 = Sunday
+    weekly_args: tuple[str, ...] = ("weekly",)

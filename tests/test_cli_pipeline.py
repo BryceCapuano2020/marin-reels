@@ -142,3 +142,42 @@ def test_ingest_real_fit_without_video(
     store = open_store(tmp_path / "data" / "marin_reels.db")
     assert store.get_ride("fat-cake").status == "no_footage"
     assert store.list_moments("fat-cake")
+
+
+def test_dry_run_ingest_does_not_create_db(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    d = _folder(home, "r-dry")
+    assert main(["ingest", str(d), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "nothing written" in out and "stored" not in out
+    assert not (home / "data" / "marin_reels.db").exists()
+
+
+def test_offset_with_several_videos(
+    home: Path,
+    video: Path,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    d = _folder(home, "r-multi", video)
+    shutil.copy(video, d / "second.mp4")
+    assert main(["ingest", str(d), "--offset", "5"]) == 1
+    err = capsys.readouterr().err
+    assert "one --offset per video" in err and err.count("\n") == 1
+    assert main(["ingest", str(d), "--offset", "x.mp4=1", "--dry-run"]) == 1
+    assert "unknown video" in capsys.readouterr().err
+    assert main(["ingest", str(d), "--offset", "0", "--offset", "0", "--dry-run"]) == 0
+
+
+def test_weekly_dry_run_and_real(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["weekly", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would write" in out and "queued" in out
+    assert not (home / "out" / "reports").exists()
+    assert main(["weekly"]) == 0
+    assert "wrote" in capsys.readouterr().out
+    assert len(list((home / "out" / "reports").glob("*.md"))) == 1
+
+
+def test_schedule_show_includes_weekly(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["schedule", "show"]) == 0
+    out = capsys.readouterr().out
+    assert "<string>weekly</string>" in out and "com.marinreels.weekly" in out

@@ -75,7 +75,7 @@ You approve and edit captions on a local page; a daily job does the posting; per
 
 - A daily scheduled job on the Mac posts the top approved clip through the Instagram API.
 - Empty queue: skip the day rather than post something weaker.
-- Guard: never post within about 20 hours of the last post, so a missed job that runs late on wake doesn't stack with the next one.
+- Guard: at most one successful post per local calendar day (Pacific time) and at least 12 hours since the last one, so a missed job that runs late on wake doesn't stack with the next slot's run.
 - Posting time rotates across a few slots (morning, lunch, evening) for the first month, then settles on the best one.
 - Trial Reels (shown to non-followers first) are used for experiments, such as music versus natural sound.
 
@@ -93,7 +93,7 @@ Build in five steps, each usable on its own, starting with the cheapest and most
 - [ ] **0. Setup.** Buy the camera, create the Instagram Creator account, set up the Meta developer app, shoot two or three test rides.
 - [ ] **1. Sync and moment detection.** One real ride in, a list of candidate windows out. Done when the flags match what you remember as the good bits.
 - [ ] **2. One clip end to end.** Fixed camera angle, one overlay widget, cleaned audio, 9:16 export. Done when a clip looks postable.
-- [ ] **3. Review page and posting.** Queue, approve, edit caption, scheduled daily post with the 20-hour guard. Done when the account posts on its own for a week.
+- [ ] **3. Review page and posting.** Queue, approve, edit caption, scheduled daily post with the once-a-day guard. Done when the account posts on its own for a week.
 - [ ] **4. Gemini scoring and camera director.** Ranking by visual interest and reactions; the 360 view moves between road, face and scenery. Done when picks beat telemetry-only picks by your judgment.
 - [ ] **5. Learning loop.** Insights pull, feature log, auto-tuning, weekly report. Done after the first report you actually act on.
 
@@ -121,7 +121,7 @@ The pipeline is very buildable; the biggest risk is the content itself, not the 
 | API Reels are capped at 90 seconds ([guide](https://postproxy.dev/blog/instagram-reels-api-publishing-guide/)) | Keep clips under 90 seconds |
 | No trending audio through the API | Natural sound by default; test music with Trial Reels |
 | Wind noise on fast descents | Wind-reduction step; drop clips that are still too noisy |
-| Mac asleep at post time | Job runs late on wake; the 20-hour guard prevents doubled posts |
+| Mac asleep at post time | Job runs late on wake; the once-per-day and 12-hour guard prevents doubled posts |
 | Automatic 360 reframing is the fiddliest stage | It comes in milestone 4, after a fixed-angle version already works |
 | Rendering in a sandbox is slow | Run the render step natively on macOS |
 

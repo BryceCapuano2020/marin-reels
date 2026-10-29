@@ -27,7 +27,7 @@ $MARIN_REELS_HOME (default: current dir)       # see marin_reels.paths
 | Review | `review/` | local web page over the store: preview, approve/reject, edit caption, notes |
 | Scoring | `scoring.py` | Gemini client behind a `Scorer` protocol; fake in tests |
 | Captions | `captions.py` | draft captions behind a `CaptionWriter` protocol; fake in tests |
-| Publish | `publish/` | Instagram Graph API client + daily job (20 h guard, slot rotation, skip on empty queue); `--dry-run` |
+| Publish | `publish/` | Instagram Graph API client + daily job (daily guard, slot rotation, skip on empty queue); `--dry-run` |
 | Learning | `learning/` | insights pull, feature log, weight retune, weekly report |
 
 ### Render conventions

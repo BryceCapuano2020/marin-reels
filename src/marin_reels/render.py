@@ -13,10 +13,12 @@ to keep the command line well under OS argument limits.
 """
 
 import json
+import logging
 import math
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +30,10 @@ from marin_reels.audio import (
     build_audio_filter,
     measure_loudness,
 )
+
+log = logging.getLogger(__name__)
+
+ENCODERS = ("libx264", "h264_videotoolbox")
 
 
 class RenderError(RuntimeError):
@@ -61,6 +67,9 @@ class RenderConfig:
     audio_bitrate: str = "160k"
     v360_interp: str = "cubic"
     camera_update_frames: int = 2
+    # "libx264" (default; CRF) or "h264_videotoolbox" (macOS hardware, opt-in, bitrate-driven).
+    video_encoder: str = "libx264"
+    hw_bitrate: str = "14M"  # target for h264_videotoolbox at 1080x1920
 
 
 @dataclass(frozen=True)
@@ -98,6 +107,10 @@ def validate_spec(spec: ClipSpec) -> None:
     if spec.duration_s >= spec.config.max_duration_s:
         raise RenderError(
             f"clip is {spec.duration_s:.1f}s; must be < {spec.config.max_duration_s:g}s"
+        )
+    if spec.config.video_encoder not in ENCODERS:
+        raise RenderError(
+            f"unknown video_encoder {spec.config.video_encoder!r}; expected one of {ENCODERS}"
         )
     if not spec.camera_path:
         raise RenderError("camera_path needs at least one keyframe")
@@ -154,6 +167,10 @@ def _v360(spec: ClipSpec, k: CameraKeyframe) -> str:
     )
 
 
+_MIN_PITCH_STEP_DEG = 0.1  # ~1.4 px at 1080x1920 / 136 deg vertical FOV
+_MIN_FOV_STEP_DEG = 0.5  # ~0.5% zoom
+
+
 def sendcmd_script(spec: ClipSpec) -> str:
     """`sendcmd` commands that animate v360 along the camera path ('' for one keyframe).
 
@@ -172,20 +189,39 @@ def sendcmd_script(spec: ClipSpec) -> str:
     n = math.ceil(spec.duration_s / step) + 1
     cur_yaw = wrap_yaw(spec.camera_path[0].yaw_deg)
     cur_pitch = spec.camera_path[0].pitch_deg
+    cur_fov = spec.camera_path[0].fov_deg
     intervals = []
     for i in range(n):
         t = i * step
         k = interpolate_camera(spec.camera_path, t)
+        # Every command makes v360 rebuild its remap tables (~60 ms at 1080x1920), so emit
+        # only what moved: held views cost nothing, and pitch/fov (slow, small) are applied
+        # in steps once they have drifted past a sub-pixel threshold. Deltas are measured
+        # against what was last *emitted*, so skipped drift accumulates and nothing is lost.
+        cmds = []
         d_yaw = round(wrap_yaw(k.yaw_deg - cur_yaw), 3)
+        if d_yaw != 0.0:
+            cmds.append(f"v360 yaw {d_yaw:.3f}")
+            cur_yaw += d_yaw
         d_pitch = round(k.pitch_deg - cur_pitch, 3)
-        cur_yaw += d_yaw
-        cur_pitch += d_pitch
-        vf = vertical_fov(k.fov_deg, c.width, c.height)
-        intervals.append(
-            f"{t:.3f} v360 yaw {d_yaw:.3f}, v360 pitch {d_pitch:.3f}, "
-            f"v360 h_fov {k.fov_deg:.3f}, v360 v_fov {vf:.3f}"
-        )
+        if abs(d_pitch) >= _MIN_PITCH_STEP_DEG or (i == n - 1 and d_pitch != 0.0):
+            cmds.append(f"v360 pitch {d_pitch:.3f}")
+            cur_pitch += d_pitch
+        if abs(k.fov_deg - cur_fov) >= _MIN_FOV_STEP_DEG or (i == n - 1 and k.fov_deg != cur_fov):
+            vf = vertical_fov(k.fov_deg, c.width, c.height)
+            cmds += [f"v360 h_fov {k.fov_deg:.3f}", f"v360 v_fov {vf:.3f}"]
+            cur_fov = k.fov_deg
+        if cmds:
+            intervals.append(f"{t:.3f} " + ", ".join(cmds))
     return ";\n".join(intervals)
+
+
+def video_encoder_args(c: RenderConfig) -> list[str]:
+    """`-c:v ...` arguments for the configured encoder."""
+    if c.video_encoder == "h264_videotoolbox":
+        # Hardware encoder; no CRF. -allow_sw lets it fall back to software if no engine is free.
+        return ["-c:v", "h264_videotoolbox", "-b:v", c.hw_bitrate, "-allow_sw", "1"]
+    return ["-c:v", "libx264", "-preset", c.preset, "-crf", str(c.crf)]
 
 
 def build_ffmpeg_command(
@@ -231,7 +267,8 @@ def build_ffmpeg_command(
     else:
         cmd += ["-an"]
     cmd += ["-t", f"{spec.duration_s:.3f}"]
-    cmd += ["-c:v", "libx264", "-preset", c.preset, "-crf", str(c.crf), "-pix_fmt", "yuv420p"]
+    cmd += video_encoder_args(c)
+    cmd += ["-pix_fmt", "yuv420p"]
     cmd += ["-r", str(c.fps), "-movflags", "+faststart"]
     if spec.has_audio:
         cmd += ["-c:a", "aac", "-b:a", c.audio_bitrate, "-ar", str(spec.audio_config.sample_rate)]
@@ -261,6 +298,7 @@ def render_clip(spec: ClipSpec) -> Path:
         spec = replace(spec, has_audio=False)
 
     loudness: LoudnessMeasurement | None = None
+    t0 = time.perf_counter()
     if spec.has_audio:
         loudness = measure_loudness(
             spec.source,
@@ -271,6 +309,7 @@ def render_clip(spec: ClipSpec) -> Path:
         )
         if math.isinf(loudness.input_i):  # digital silence: loudnorm can't measure
             loudness = None
+    t1 = time.perf_counter()
 
     with tempfile.TemporaryDirectory(prefix="marin-reels-") as tmp:
         script = sendcmd_script(spec)
@@ -281,6 +320,10 @@ def render_clip(spec: ClipSpec) -> Path:
         cmd = build_ffmpeg_command(spec, loudness, sendcmd_path=script_path)
         cmd[1:1] = ["-v", "warning"]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    log.info(
+        "render %s: loudnorm pass1 %.1fs, ffmpeg %s %.1fs",
+        spec.output.name, t1 - t0, spec.config.video_encoder, time.perf_counter() - t1,
+    )  # fmt: skip
     if proc.returncode != 0:
         raise RenderError(f"ffmpeg failed ({proc.returncode}): ...{_tail(proc.stderr)}")
     low = proc.stderr.lower()

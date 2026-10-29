@@ -3,7 +3,9 @@
 import argparse
 import json
 import logging
+import os
 import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -25,6 +27,7 @@ from marin_reels.pipeline import (
     resolve_offsets,
 )
 from marin_reels.publish.job import ReelPublisher
+from marin_reels.render import ENCODERS, RenderConfig
 from marin_reels.store import Store, open_store
 
 
@@ -55,8 +58,26 @@ def _ride_dir(arg: Path, paths: Paths) -> Path:
     raise CliError(f"ride folder not found: {arg}")
 
 
-def _config(paths: Paths) -> PipelineConfig:
-    return PipelineConfig(out_dir=paths.out)
+def resolve_encoder(fast: bool = False, env: Mapping[str, str] | None = None) -> str:
+    """Video encoder: ``--fast`` means h264_videotoolbox (macOS only); else
+    ``MARIN_REELS_ENCODER``; else libx264. CI and tests stay on libx264."""
+    if fast:
+        if sys.platform != "darwin":
+            print("warning: --fast needs macOS VideoToolbox; using libx264", file=sys.stderr)
+            return "libx264"
+        return "h264_videotoolbox"
+    name = (os.environ if env is None else env).get("MARIN_REELS_ENCODER", "").strip()
+    if not name:
+        return "libx264"
+    if name not in ENCODERS:
+        raise CliError(f"MARIN_REELS_ENCODER={name!r}: expected one of {', '.join(ENCODERS)}")
+    return name
+
+
+def _config(paths: Paths, fast: bool = False) -> PipelineConfig:
+    return PipelineConfig(
+        out_dir=paths.out, render=RenderConfig(video_encoder=resolve_encoder(fast))
+    )
 
 
 def _print_result(res: RideResult) -> None:
@@ -74,12 +95,14 @@ def _print_result(res: RideResult) -> None:
 
 
 def _cmd_ingest(args: argparse.Namespace, paths: Paths, store: Store) -> int:
+    if args.timings:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     ride_dir = _ride_dir(args.ride_dir, paths)
     _fit, videos = find_inputs(ride_dir)
     res = process_ride(
         ride_dir,
         store,
-        _config(paths),
+        _config(paths, args.fast),
         scorer=default_scorer(args.fake_ai),
         caption_writer=default_caption_writer(args.fake_ai),
         dry_run=args.dry_run,
@@ -87,6 +110,10 @@ def _cmd_ingest(args: argparse.Namespace, paths: Paths, store: Store) -> int:
         manual_offset_s=resolve_offsets(videos, args.offset),
     )
     _print_result(res)
+    if args.timings:
+        for name, secs in res.timings.items():
+            print(f"  {name:<10} {secs:7.1f}s")
+        print(f"  {'total':<10} {sum(res.timings.values()):7.1f}s")
     return 1 if res.status == "needs_sync" else 0
 
 
@@ -249,6 +276,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ingest.add_argument("--force", action="store_true", help="rebuild clips (archives old ones)")
     ingest.add_argument("--dry-run", action="store_true", help="plan only; write nothing")
+    ingest.add_argument(
+        "--fast",
+        action="store_true",
+        help="use the macOS hardware encoder (h264_videotoolbox); slightly larger files",
+    )
+    ingest.add_argument("--timings", action="store_true", help="print per-stage wall times")
 
     watch = sub.add_parser("watch", help="watch rides/ and ingest new ride folders")
     watch.add_argument("--fake-ai", action="store_true")

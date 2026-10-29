@@ -135,8 +135,13 @@ def test_interpolation_and_yaw_wrap() -> None:
     assert interpolate_camera(wrap, 0.25).yaw_deg == pytest.approx(-5)
 
 
+def _deltas(script: str, name: str) -> list[float]:
+    key = f"v360 {name} "
+    return [float(line.split(key)[1].split(",")[0]) for line in script.split(";\n") if key in line]
+
+
 def _yaw_deltas(script: str) -> list[float]:
-    return [float(line.split("v360 yaw ")[1].split(",")[0]) for line in script.split(";\n")]
+    return _deltas(script, "yaw")
 
 
 def test_wrap_yaw_and_pitch_validation(tmp_path: Path) -> None:
@@ -169,10 +174,46 @@ def test_sendcmd_multi_keyframe(tmp_path: Path) -> None:
     path = (CameraKeyframe(0, 0, 0, 90), CameraKeyframe(2, 60, 0, 90))
     spec = _spec(tmp_path, camera_path=path)
     script = sendcmd_script(spec)
-    assert script.startswith("0.000 v360 yaw 0.000")
+    assert "yaw 0.000" not in script  # no-op commands are skipped (each rebuilds v360's maps)
     assert sum(_yaw_deltas(script)) == pytest.approx(60, abs=0.01)  # v360 yaw is cumulative
     assert "sendcmd=c='" in _graph(build_ffmpeg_command(spec))
     assert sendcmd_script(_spec(tmp_path)) == ""
+
+
+def test_sendcmd_skips_held_views_and_reaches_targets(tmp_path: Path) -> None:
+    held = (CameraKeyframe(0, 0, -8, 100), CameraKeyframe(5, 0, -8, 100))
+    assert sendcmd_script(_spec(tmp_path, camera_path=held)) == ""
+    # hold 2 s, move 2 s (yaw, pitch and fov all change), hold 2 s
+    path = (
+        CameraKeyframe(0, 0, -8, 100),
+        CameraKeyframe(2, 0, -8, 100),
+        CameraKeyframe(4, 120, 0, 90),
+        CameraKeyframe(6, 120, 0, 90),
+    )
+    spec = _spec(tmp_path, camera_path=path, source_start_s=0.0, source_end_s=6.0)
+    script = sendcmd_script(spec)
+    n_all = int(6 * 30 / 2) + 1
+    assert script.count("\n") + 1 < n_all * 0.7  # holds emit nothing
+    assert sum(_yaw_deltas(script)) == pytest.approx(120, abs=0.01)
+    assert sum(_deltas(script, "pitch")) == pytest.approx(8, abs=0.01)
+    assert _deltas(script, "h_fov")[-1] == pytest.approx(90)
+    first = float(script.split(" ", 1)[0])
+    assert first >= 2.0  # nothing before the move starts
+
+
+def test_video_encoder_args(tmp_path: Path) -> None:
+    from marin_reels.render import video_encoder_args
+
+    assert video_encoder_args(RenderConfig()) == [
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+    ]  # fmt: skip
+    hw = RenderConfig(video_encoder="h264_videotoolbox", hw_bitrate="12M")
+    assert video_encoder_args(hw) == ["-c:v", "h264_videotoolbox", "-b:v", "12M", "-allow_sw", "1"]
+    cmd = build_ffmpeg_command(_spec(tmp_path, config=hw))
+    assert "h264_videotoolbox" in cmd and "libx264" not in cmd and "-crf" not in cmd
+    assert "libx264" in build_ffmpeg_command(_spec(tmp_path))
+    with pytest.raises(RenderError, match="video_encoder"):
+        build_ffmpeg_command(_spec(tmp_path, config=RenderConfig(video_encoder="nvenc")))
 
 
 def test_parse_loudnorm_json() -> None:

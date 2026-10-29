@@ -36,6 +36,8 @@ $MARIN_REELS_HOME (default: current dir)       # see marin_reels.paths
 
 - Output: 1080×1920, 30 fps, H.264 (yuv420p, `+faststart`), AAC 48 kHz, loudness ≈ −14 LUFS, < 90 s.
 - Reframing uses ffmpeg's `v360` filter (equirect → flat). A camera path is a list of keyframes `(t_s, yaw_deg, pitch_deg, fov_deg)`; milestone 2 uses a single fixed keyframe.
+- Encoder: `libx264` (CRF 20, medium) by default; opt in to macOS `h264_videotoolbox` (14 Mb/s, `-allow_sw 1`) with `ingest --fast` or `MARIN_REELS_ENCODER=h264_videotoolbox`. CI/tests stay on libx264.
+- Perf: every runtime `v360` command (sendcmd) rebuilds its remap tables (~60 ms at 1080x1920), so `sendcmd_script` emits only what moved; held views cost nothing. `ingest --timings` prints per-stage wall times. Scorers with `needs_previews = False` (FakeScorer) skip the preview cuts.
 - Instagram UI safe zone (keep overlays out): top 220 px, bottom 420 px, right 140 px of the 1080×1920 frame.
 
 ## Rules
@@ -76,4 +78,4 @@ Clip `render_path` / `thumbnail_path` are relative to `paths.out` (review media 
 
 ### CLI
 
-`ingest <ride_dir|ride_id> [--fake-ai] [--offset S] [--force] [--dry-run]`, `watch [--fake-ai]` (polling; run in a terminal or under launchd), `sync <ride_dir>`, `render-moment <ride_dir> --moment N [--out P]`, `review [--port 8765]`, `queue`, `post [--dry-run]`, `pull-metrics [--dry-run]`, `schedule install|uninstall|show`. All use `MARIN_REELS_HOME`; errors are one line on stderr with exit 1. Scorer choice: `--fake-ai` -> `FakeScorer`, else `GEMINI_API_KEY` -> `GeminiScorer`, else telemetry only.
+`ingest <ride_dir|ride_id> [--fake-ai] [--offset S] [--force] [--dry-run] [--fast] [--timings]`, `watch [--fake-ai]` (polling; run in a terminal or under launchd), `sync <ride_dir>`, `render-moment <ride_dir> --moment N [--out P]`, `review [--port 8765]`, `queue`, `post [--dry-run]`, `pull-metrics [--dry-run]`, `schedule install|uninstall|show`. All use `MARIN_REELS_HOME`; errors are one line on stderr with exit 1. Scorer choice: `--fake-ai` -> `FakeScorer`, else `GEMINI_API_KEY` -> `GeminiScorer`, else telemetry only.

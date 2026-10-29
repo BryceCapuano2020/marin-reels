@@ -15,8 +15,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
+
 log = logging.getLogger(__name__)
 
+# Verify this model id is still available (and priced as below) before relying on it.
+# Override without code changes via env GEMINI_MODEL (read by GeminiConfig.from_env()).
 # PLAN.md: Gemini's promotional Flash pricing is due to rise after 2026-12-31. Recheck this
 # model id and the prices below then (override via GeminiConfig / env GEMINI_MODEL).
 DEFAULT_MODEL = "gemini-2.5-flash"
@@ -39,6 +43,10 @@ class GeminiRequestError(GeminiError):
     """The request failed (after retries) or the key is missing."""
 
 
+class GeminiAuthError(GeminiRequestError):
+    """Missing or rejected API key (not retryable)."""
+
+
 @dataclass(frozen=True)
 class GeminiConfig:
     model: str = DEFAULT_MODEL
@@ -53,6 +61,8 @@ class GeminiConfig:
 
     @classmethod
     def from_env(cls) -> GeminiConfig:
+        """Defaults, with the model taken from env ``GEMINI_MODEL`` if set (also from .env)."""
+        load_env()
         return cls(model=os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL)
 
 
@@ -80,10 +90,23 @@ def usage_from_response(response: Any, cfg: GeminiConfig) -> Usage:
     return Usage(prompt, out, estimate_cost(prompt, out, cfg))
 
 
+def load_env() -> None:
+    """Load ``.env`` (GEMINI_API_KEY etc.) into the environment if python-dotenv is present.
+
+    Existing environment variables win over the file.
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:  # pragma: no cover
+        return
+    load_dotenv(override=False)
+
+
 def make_client(cfg: GeminiConfig) -> Any:
+    load_env()
     key = os.environ.get(cfg.api_key_env)
     if not key:
-        raise GeminiRequestError(f"{cfg.api_key_env} is not set (put it in .env)")
+        raise GeminiAuthError(f"{cfg.api_key_env} is not set (put it in .env)")
     from google import genai
     from google.genai import types
 
@@ -134,7 +157,7 @@ def _retryable(exc: Exception) -> bool:
     code = getattr(exc, "code", None)
     if isinstance(code, int):
         return code in RETRYABLE_CODES
-    return isinstance(exc, ConnectionError | TimeoutError)
+    return isinstance(exc, ConnectionError | TimeoutError | httpx.TransportError)
 
 
 def generate_parsed[T](
@@ -160,6 +183,8 @@ def generate_parsed[T](
                 model=cfg.model, contents=contents, config=gen_config
             )
         except Exception as e:
+            if getattr(e, "code", None) in (401, 403):
+                raise GeminiAuthError(f"{label}: API key rejected: {e}") from e
             if not _retryable(e):
                 raise GeminiRequestError(f"{label}: {e}") from e
             last = GeminiRequestError(f"{label}: {e}")

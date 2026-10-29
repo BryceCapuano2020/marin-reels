@@ -172,3 +172,19 @@ def test_default_peak_outside_window_ignored() -> None:
 def test_default_paths_always_valid(kind: str) -> None:
     for dur in (8.0, 20.0, 85.0):
         check_path(default_director(moment(kind, dur=dur, peak=dur / 2)))
+
+
+def test_pitch_never_exceeds_poles() -> None:
+    for pitch in (90.0, -90.0, 89.99):
+        p = build_camera_path(
+            [ViewSuggestion(0, "custom", 0, 0), ViewSuggestion(10, "custom", 100, pitch)], 30.0
+        )
+        assert all(-90.0 <= k.pitch_deg <= 90.0 for k in p)
+        assert p[-1].pitch_deg == pitch
+        validate_spec(ClipSpec(Path("a"), 0, 30, Path("b"), tuple(p)))
+
+
+def test_default_rider_pan_keeps_road_first() -> None:
+    p = default_director(moment("climb", dur=60, peak=1.0))
+    first_move = next(k.t_s for a, k in zip(p, p[1:], strict=False) if k.yaw_deg != a.yaw_deg)
+    assert first_move >= 2.0

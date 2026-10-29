@@ -63,6 +63,7 @@ class DirectorConfig:
     scenery_kinds: tuple[str, ...] = ("summit",)
     scenery_side: str = "scenery-right"
     stop_kinds: tuple[str, ...] = ("stop",)
+    min_road_s: float = 2.0  # road shown before the first pan to the rider
     fallback_peak_frac: float = 0.5  # where to look at the rider when a moment has no peak
 
     def preset(self, view: str) -> ViewPreset:
@@ -102,6 +103,10 @@ def _same(a: ViewPreset, b: ViewPreset) -> bool:
 def _wrap(yaw: float) -> float:
     y = wrap_yaw(yaw)
     return -180.0 if y >= 180.0 else y  # float rounding can land exactly on +180
+
+
+def _pitch(p: float) -> float:
+    return max(-90.0, min(90.0, p))
 
 
 def _smoothstep(x: float) -> float:
@@ -153,8 +158,12 @@ def build_camera_path(
                 CameraKeyframe(
                     start + d * f,
                     _wrap(cur.yaw_deg + dyaw * e) if i < cfg.ease_steps else _wrap(tgt.yaw_deg),
-                    cur.pitch_deg + (tgt.pitch_deg - cur.pitch_deg) * e,
-                    cur.fov_deg + (tgt.fov_deg - cur.fov_deg) * e,
+                    _pitch(cur.pitch_deg + (tgt.pitch_deg - cur.pitch_deg) * e)
+                    if i < cfg.ease_steps
+                    else _pitch(tgt.pitch_deg),
+                    cur.fov_deg + (tgt.fov_deg - cur.fov_deg) * e
+                    if i < cfg.ease_steps
+                    else tgt.fov_deg,
                 )
             )
         cur = tgt
@@ -183,6 +192,10 @@ def default_suggestions(moment: Moment, cfg: DirectorConfig | None = None) -> li
     out = [ViewSuggestion(0.0, "road")]
     if moment.kind in cfg.rider_kinds:
         c = peak if peak is not None else dur * cfg.fallback_peak_frac
+        # keep a little road first: the pan (centred on c - dwell/2) must start after min_road_s
+        lead = cfg.min_road_s + _move_duration(cfg.road, cfg.rider, cfg) / 2
+        if dur >= 2 * lead + cfg.rider_dwell_s:
+            c = max(c, lead + cfg.rider_dwell_s / 2)
         out += [
             ViewSuggestion(c - cfg.rider_dwell_s / 2, "rider"),
             ViewSuggestion(c + cfg.rider_dwell_s / 2, "road"),

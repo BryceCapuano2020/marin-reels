@@ -66,6 +66,7 @@ __all__ = [
     "default_director",
     "default_suggestions",
     "make_previews",
+    "make_previews_clamped",
     "overall_score",
     "parse_score_json",
 ]
@@ -214,18 +215,23 @@ def overall_score(
 ) -> float:
     """Blend telemetry and Gemini scores (0-1). Failed scoring falls back to telemetry only."""
     cfg = config or ScoringConfig()
-    tele = min(max(telemetry_score, 0.0), 1.0)
+
+    def fin(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
+        return min(max(v, lo), hi) if math.isfinite(v) else 0.0
+
+    tele = fin(telemetry_score)
     if result.fallback:
         return tele
     w = cfg.weights
-    total = max(w.telemetry, 0.0) + max(w.visual_interest, 0.0) + max(w.rider_reaction, 0.0)
+    wt, wv, wr = (
+        fin(w.telemetry, hi=math.inf),
+        fin(w.visual_interest, hi=math.inf),
+        fin(w.rider_reaction, hi=math.inf),
+    )
+    total = wt + wv + wr
     if total <= 0:
         return tele
-    s = (
-        max(w.telemetry, 0.0) * tele
-        + max(w.visual_interest, 0.0) * result.visual_interest
-        + max(w.rider_reaction, 0.0) * result.rider_reaction
-    ) / total
+    s = (wt * tele + wv * fin(result.visual_interest) + wr * fin(result.rider_reaction)) / total
     for flag in result.flags:
         s *= cfg.flag_penalties.get(flag, 1.0)
     return min(max(s, 0.0), 1.0)
@@ -315,19 +321,39 @@ def make_previews(
 ) -> tuple[Path, Path]:
     """Cut low-res (front/road, rider) preview clips of ``video[start_s:end_s]``.
 
-    One ffmpeg pass decodes the 360 video once and writes both views.
+    One ffmpeg pass decodes the 360 video once and writes both views. The window is clamped
+    to the video; use :func:`make_previews_clamped` to also learn the actual duration.
     """
+    front, rider, _ = make_previews_clamped(video, start_s, end_s, out_dir, config)
+    return front, rider
+
+
+def make_previews_clamped(
+    video: Path,
+    start_s: float,
+    end_s: float,
+    out_dir: Path,
+    config: PreviewConfig | None = None,
+) -> tuple[Path, Path, float]:
+    """Like :func:`make_previews` but also returns the real window duration, so
+    ``ScoringInput.duration_s`` matches when the window runs past the end of the video."""
+    from marin_reels.render import probe
+
     cfg = config or PreviewConfig()
     if start_s < 0 or end_s <= start_s:
         raise ScoringError(f"invalid window {start_s}..{end_s}")
+    try:
+        info = probe(video)
+    except Exception as e:
+        raise ScoringError(f"cannot read {video}: {e}") from e
+    if info.duration_s > 0:
+        end_s = min(end_s, info.duration_s)
+    if end_s <= start_s:
+        raise ScoringError(f"window starts at {start_s}s, past the end of the video")
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{video.stem}_{int(round(start_s * 1000)):08d}_{int(round(end_s * 1000)):08d}"
     front, rider = out_dir / f"{stem}_front.mp4", out_dir / f"{stem}_rider.mp4"
-    has_audio = False
-    if cfg.include_audio:
-        from marin_reels.render import probe
-
-        has_audio = probe(video).has_audio
+    has_audio = cfg.include_audio and info.has_audio
     cmd = build_preview_command(video, start_s, end_s, front, rider, cfg, has_audio)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -335,7 +361,7 @@ def make_previews(
         raise ScoringError(f"{cfg.ffmpeg} not found") from e
     if proc.returncode != 0 or not front.exists() or not rider.exists():
         raise ScoringError(f"ffmpeg preview failed: {proc.stderr[-1000:]}")
-    return front, rider
+    return front, rider, end_s - start_s
 
 
 # --- parsing ------------------------------------------------------------------------------
@@ -352,8 +378,10 @@ class _HighlightSchema(BaseModel):
 class _CameraSchema(BaseModel):
     t_s: float = Field(description="Seconds from the start; first entry is 0")
     view: Literal["road", "rider", "scenery-left", "scenery-right", "custom"]
-    yaw_deg: float = Field(0.0, description="Only for custom: 0 = forward, positive = right")
-    pitch_deg: float = Field(0.0, description="Only for custom: -90..90, positive = up")
+    yaw_deg: float | None = Field(
+        None, description="Only for custom: 0 = forward, positive = right"
+    )
+    pitch_deg: float | None = Field(None, description="Only for custom: -90..90, positive = up")
 
 
 class _BestWindowSchema(BaseModel):
@@ -547,13 +575,12 @@ class GeminiScorer:
                 raise ScoringError(str(e)) from e
         return self._client
 
-    def _video_parts(self, paths: Sequence[Path]) -> tuple[list[Any], list[str]]:
+    def _video_parts(self, paths: Sequence[Path], uploaded: list[str]) -> list[Any]:
         from google.genai import types
 
         meta = types.VideoMetadata(fps=self.sample_fps)
         total = sum(p.stat().st_size for p in paths)
         parts: list[Any] = []
-        uploaded: list[str] = []
         for p in paths:
             if total <= self.inline_max_bytes:
                 blob = types.Blob(data=p.read_bytes(), mime_type="video/mp4")
@@ -575,14 +602,20 @@ class GeminiScorer:
                     video_metadata=meta,
                 )
             )
-        return parts, uploaded
+        return parts
 
     def score(self, window: ScoringInput) -> ScoreResult:
         from google.genai import types
 
         client = self.client
-        parts, uploaded = self._video_parts([window.front_path, window.rider_path])
+        uploaded: list[str] = []
         try:
+            try:
+                parts = self._video_parts([window.front_path, window.rider_path], uploaded)
+            except ScoringError:
+                raise
+            except Exception as e:
+                raise ScoringError(f"could not attach previews: {e}") from e
             contents = [
                 build_prompt(window, self.previews_have_audio, self.config),
                 "VIDEO 1 (road ahead):",

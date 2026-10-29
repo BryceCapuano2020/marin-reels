@@ -1,9 +1,12 @@
 import json
+import math
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from fakes_gemini import ApiError, FakeClient, response
 
@@ -22,6 +25,7 @@ from marin_reels.scoring import (
     ViewSuggestion,
     camera_path_from_suggestions,
     make_previews,
+    make_previews_clamped,
     overall_score,
     parse_score_json,
 )
@@ -313,3 +317,82 @@ def test_make_previews_bad_input(equirect: Path, tmp_path: Path) -> None:
         make_previews(equirect, 3.0, 2.0, tmp_path, TINY)
     with pytest.raises(ScoringError):
         make_previews(tmp_path / "missing.mp4", 0.0, 2.0, tmp_path, TINY)
+
+
+def test_overall_score_non_finite_inputs() -> None:
+    nan = float("nan")
+    assert overall_score(nan, result(0.8, 0.8)) == pytest.approx(0.48)
+    assert math.isfinite(overall_score(nan, result(0.8, 0.8)))
+    bad_w = ScoringConfig(weights=ScoringWeights(nan, 0.5, nan))
+    assert overall_score(0.9, result(0.8, 0.2), bad_w) == pytest.approx(0.8)
+    assert overall_score(0.5, result(nan, nan)) == pytest.approx(0.2)
+    assert (
+        overall_score(nan, result(0.8, 0.8), ScoringConfig(weights=ScoringWeights(nan, nan, nan)))
+        == 0.0
+    )
+
+
+def test_scorer_cleans_up_when_second_upload_fails(tmp_path: Path) -> None:
+    client = FakeClient([response(json.dumps(GOOD))])
+    orig = client.files.upload
+
+    def flaky(file: str, config: Any = None) -> Any:
+        if client.uploads:
+            raise RuntimeError("boom")
+        return orig(file, config)
+
+    client.files.upload = flaky
+    with pytest.raises(ScoringError, match="boom"):
+        scorer(client, inline_max_bytes=1).score(window(tmp_path))
+    assert client.deleted == ["files/1"]
+    assert client.calls == []
+
+
+def test_scorer_cleans_up_when_file_processing_fails(tmp_path: Path) -> None:
+    client = FakeClient([response(json.dumps(GOOD))])
+    client.files.get = lambda name: SimpleNamespace(
+        name=name, uri="u", state=SimpleNamespace(name="FAILED")
+    )
+    with pytest.raises(ScoringError, match="failed to process"):
+        scorer(client, inline_max_bytes=1).score(window(tmp_path))
+    assert client.deleted == ["files/1"]
+
+
+def test_httpx_transport_errors_are_retried(tmp_path: Path) -> None:
+    client = FakeClient(
+        [httpx.ReadTimeout("slow"), httpx.ConnectError("down"), response(json.dumps(GOOD))]
+    )
+    assert not scorer(client).score(window(tmp_path)).fallback
+    assert len(client.calls) == 3
+
+
+def test_custom_view_at_pole_gives_valid_render_path() -> None:
+    from marin_reels.render import ClipSpec, validate_spec
+
+    r = ScoreResult(
+        0.5,
+        0.5,
+        30.0,
+        camera=(ViewSuggestion(0, "road"), ViewSuggestion(10, "custom", 40.0, 90.0)),
+    )
+    p = camera_path_from_suggestions(r)
+    assert all(-90.0 <= k.pitch_deg <= 90.0 for k in p)
+    assert p[-1].pitch_deg == 90.0
+    validate_spec(ClipSpec(Path("a"), 0, 30, Path("b"), tuple(p)))
+
+
+def test_schema_camera_has_no_non_null_defaults() -> None:
+    from marin_reels.scoring import ScoreSchema
+
+    props = ScoreSchema.model_json_schema()["$defs"]["_CameraSchema"]["properties"]
+    for name in ("yaw_deg", "pitch_deg"):
+        assert props[name].get("default") is None
+
+
+@needs_ffmpeg
+def test_make_previews_clamps_to_video_end(equirect: Path, tmp_path: Path) -> None:
+    front, _, dur = make_previews_clamped(equirect, 2.0, 50.0, tmp_path, TINY)
+    assert dur == pytest.approx(2.0, abs=0.3)
+    assert probe(front).duration_s == pytest.approx(dur, abs=0.6)
+    with pytest.raises(ScoringError, match="past the end"):
+        make_previews_clamped(equirect, 30.0, 40.0, tmp_path, TINY)

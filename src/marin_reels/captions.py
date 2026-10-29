@@ -14,13 +14,14 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
 
 from marin_reels.gemini import (
+    GeminiAuthError,
     GeminiConfig,
     GeminiError,
     GeminiParseError,
@@ -85,6 +86,7 @@ class CaptionDraft:
     text: str
     hashtags: tuple[str, ...]  # lowercase, no '#'
     alt_text: str = ""
+    fallback_reason: str | None = None  # set when a non-primary writer produced this
 
     def full_text(self) -> str:
         """Caption as posted: text, blank line, hashtags."""
@@ -185,6 +187,9 @@ def finalize_hashtags(
     return tuple(tags[:limit])
 
 
+_JOINERS = "\u200d\ufe0e\ufe0f"  # ZWJ and variation selectors: never end a cut on these
+
+
 def truncate_text(text: str, limit: int) -> str:
     text = text.strip()
     if len(text) <= limit:
@@ -194,7 +199,10 @@ def truncate_text(text: str, limit: int) -> str:
     end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
     if end >= limit // 2:
         return cut[: end + 1]
-    return cut.rsplit(" ", 1)[0].rstrip(",;:-") + "…"
+    words = cut.rsplit(None, 1)
+    # cut at whitespace so an emoji sequence is never split; a single huge token is hard-cut
+    cut = words[0] if len(words) == 2 else cut
+    return cut.rstrip(_JOINERS + ",;:- ") + "…"
 
 
 def clean_text(text: str, cfg: CaptionConfig) -> str:
@@ -221,6 +229,14 @@ def finalize_draft(
 _NUM_RE = re.compile(r"\d+(?::\d+)*(?:[.,]\d+)?")
 
 
+def _flat_strings(m: Mapping[str, Any]) -> Iterable[str]:
+    for v in m.values():
+        if isinstance(v, str):
+            yield v
+        elif isinstance(v, Mapping):
+            yield from _flat_strings(v)
+
+
 def _flat_numbers(m: Mapping[str, Any]) -> Iterable[float]:
     for v in m.values():
         if _is_num(v):
@@ -240,7 +256,7 @@ def allowed_numbers(ctx: CaptionContext) -> set[str]:
             allowed |= {f"{v / 1000:.1f}", f"{v / 1000:g}", f"{v / 1000:.0f}"}
         if abs(v) >= 60:
             allowed |= {f"{v / 60:.0f}", f"{v / 60:.1f}", f"{v / 60:g}"}
-    for s in (ctx.spot, ctx.series):
+    for s in (ctx.spot, ctx.series, *_flat_strings(ctx.tags), *_flat_strings(ctx.ride_summary)):
         allowed.update(_NUM_RE.findall(s or ""))
     if ctx.ride_date:
         allowed |= {str(ctx.ride_date.day), str(ctx.ride_date.month), str(ctx.ride_date.year)}
@@ -444,6 +460,9 @@ class GeminiCaptionWriter:
             return f"numbers not in the facts: {bad}"
         return None
 
+    def _fallback(self, ctx: CaptionContext, reason: str) -> CaptionDraft:
+        return replace(self.fallback.draft(ctx), fallback_reason=reason)
+
     def draft(self, ctx: CaptionContext) -> CaptionDraft:
         try:
             if self._client is None:
@@ -457,13 +476,16 @@ class GeminiCaptionWriter:
                 sleep=self._sleep,
                 label="caption",
             )
+        except GeminiAuthError as e:
+            log.error("Gemini API key missing or rejected, using fallback captions: %s", e)
+            return self._fallback(ctx, f"auth: {e}")
         except GeminiError as e:
             log.warning("Gemini caption failed, using fallback: %s", e)
-            return self.fallback.draft(ctx)
+            return self._fallback(ctx, f"gemini_error: {e}")
         self.total_cost_usd += usage.cost_usd
         draft = finalize_draft(text, tags, alt, ctx, self.config)
         reason = self._validate(draft, ctx)
         if reason:
             log.warning("rejecting Gemini caption (%s), using fallback", reason)
-            return self.fallback.draft(ctx)
+            return self._fallback(ctx, f"rejected: {reason}")
         return draft

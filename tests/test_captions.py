@@ -1,4 +1,6 @@
 import json
+import logging
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from marin_reels.captions import (
     finalize_draft,
     fmt_duration,
     load_style_examples,
+    truncate_text,
     unsupported_numbers,
 )
 from marin_reels.gemini import GeminiConfig
@@ -35,6 +38,13 @@ CLIMB = CaptionContext(
     ride_date=date(2026, 10, 27),
     series="Every climb in Marin, ranked",
 )
+
+
+def assert_fallback(d: CaptionDraft, ctx: CaptionContext | None = None, prefix: str = "") -> None:
+    ctx = ctx or CLIMB
+    assert d.fallback_reason is not None
+    assert d.fallback_reason.startswith(prefix)
+    assert replace(d, fallback_reason=None) == TemplateCaptionWriter().draft(ctx)
 
 
 def writer(client: FakeClient, **kw: Any) -> GeminiCaptionWriter:
@@ -187,7 +197,7 @@ def test_gemini_writer_prompt_includes_few_shot_examples() -> None:
 def test_gemini_writer_malformed_falls_back_to_template(bad: str) -> None:
     client = FakeClient([response(bad)])
     d = writer(client).draft(CLIMB)
-    assert d == TemplateCaptionWriter().draft(CLIMB)
+    assert_fallback(d, prefix="gemini_error")
     assert len(client.calls) == 3
 
 
@@ -198,23 +208,29 @@ def test_gemini_writer_retries_then_succeeds() -> None:
 
 
 def test_gemini_writer_api_failure_falls_back() -> None:
-    assert writer(FakeClient([ApiError(400)])).draft(CLIMB) == TemplateCaptionWriter().draft(CLIMB)
+    assert_fallback(writer(FakeClient([ApiError(400)])).draft(CLIMB), prefix="gemini_error")
+
+
+def test_gemini_writer_rejected_key_logs_error(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.ERROR):
+        d = writer(FakeClient([ApiError(401)])).draft(CLIMB)
+    assert_fallback(d, prefix="auth")
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
 
 
 def test_gemini_writer_missing_key_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    d = GeminiCaptionWriter(GeminiConfig()).draft(CLIMB)
-    assert d == TemplateCaptionWriter().draft(CLIMB)
+    assert_fallback(GeminiCaptionWriter(GeminiConfig()).draft(CLIMB), prefix="auth")
 
 
 def test_gemini_writer_rejects_invented_numbers() -> None:
     client = FakeClient([response(good(text="Crushed it at 42 km/h up Hawk Hill."))])
-    assert writer(client).draft(CLIMB) == TemplateCaptionWriter().draft(CLIMB)
+    assert_fallback(writer(client).draft(CLIMB), prefix="rejected")
 
 
 def test_gemini_writer_rejects_ai_boilerplate() -> None:
     client = FakeClient([response(good(text="Excited to share this Hawk Hill climb!"))])
-    assert writer(client).draft(CLIMB) == TemplateCaptionWriter().draft(CLIMB)
+    assert_fallback(writer(client).draft(CLIMB), prefix="rejected")
 
 
 def test_gemini_writer_cleans_oversized_output() -> None:
@@ -233,7 +249,7 @@ def test_gemini_writer_accepts_string_hashtags() -> None:
 def test_custom_fallback_used() -> None:
     canned = CaptionDraft("fallback", ("marin",))
     w = writer(FakeClient([response("bad")]), fallback=FakeCaptionWriter(canned))
-    assert w.draft(CLIMB) == canned
+    assert replace(w.draft(CLIMB), fallback_reason=None) == canned
 
 
 def test_fake_writer_records_calls() -> None:
@@ -292,3 +308,18 @@ def test_load_style_examples_empty_store(tmp_path: Path) -> None:
     st = open_store(tmp_path / "db.sqlite")
     assert load_style_examples(st) == []
     st.close()
+
+
+def test_numbers_inside_string_tags_allowed() -> None:
+    ctx = CaptionContext("climb", tags={"label": "Route 101 loop"}, ride_summary={"name": "Ride 7"})
+    assert unsupported_numbers("Route 101, ride 7", ctx) == []
+    assert unsupported_numbers("Route 102", ctx) == ["102"]
+
+
+def test_truncate_does_not_split_emoji_sequences() -> None:
+    family = "👨\u200d👩\u200d👧"
+    for n in range(8, 30):
+        out = truncate_text("ab " + family * 6 + " tail", n)
+        assert not out.rstrip("…").endswith(("\u200d", "\ufe0f"))
+    out = truncate_text("hello ❤️❤️❤️❤️❤️", 9)
+    assert out == "hello…"

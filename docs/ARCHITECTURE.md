@@ -25,8 +25,10 @@ $MARIN_REELS_HOME (default: current dir)       # see marin_reels.paths
 | Overlays | `overlays/` | `render_overlay_track(ride, start_utc, end_utc, out_path, fps=30, size=(1080, 1920)) -> Path`: transparent video (alpha) with the same duration/fps as the clip |
 | Store | `store.py` | SQLite via stdlib `sqlite3`: rides, moments, clips, posts, metrics, notes |
 | Review | `review/` | local web page over the store: preview, approve/reject, edit caption, notes |
-| Scoring | `scoring.py` | Gemini client behind a `Scorer` protocol; fake in tests |
-| Captions | `captions.py` | draft captions behind a `CaptionWriter` protocol; fake in tests |
+| Scoring | `scoring.py` | `make_previews(video, start_s, end_s, out_dir) -> (front, rider)`; `Scorer.score(ScoringInput) -> ScoreResult` (Gemini behind a protocol; `FakeScorer` in tests); `overall_score(telemetry, result, config)` |
+| Director | `director.py` | `default_director(moment) -> list[CameraKeyframe]` (no Gemini); `camera_path_from_suggestions(result)` (also in `scoring`) rate-limits Gemini's view suggestions |
+| Captions | `captions.py` | `CaptionWriter.draft(CaptionContext) -> CaptionDraft` (Gemini with template fallback; fake in tests); `load_style_examples(store)` for few-shot |
+| Gemini plumbing | `gemini.py` | shared config (model, prices), retries, cost logging; key from `GEMINI_API_KEY` |
 | Publish | `publish/` | Instagram Graph API client + daily job (20 h guard, slot rotation, skip on empty queue); `--dry-run` |
 | Learning | `learning/` | insights pull, feature log, weight retune, weekly report |
 

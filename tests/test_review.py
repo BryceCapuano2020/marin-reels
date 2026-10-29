@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,7 +19,7 @@ def media(tmp_path: Path) -> Path:
     (root / "r1").mkdir(parents=True)
     (root / "r1" / "a.mp4").write_bytes(b"fakevideo")
     (root / "r1" / "a.jpg").write_bytes(b"fakejpg")
-    (tmp_path / "secret.txt").write_text("nope")
+    (tmp_path / "secret.mp4").write_text("nope")
     return root
 
 
@@ -101,7 +103,7 @@ def test_approve_reject_and_next_to_post(client: TestClient, db: Path) -> None:
     st = open_store(db)
     assert st.get_clip(1).status == "approved" and st.get_clip(2).status == "rejected"
     assert "clip #2" not in client.get("/", params={"status": "review"}).text.split("<main>")[0]
-    assert "Second" not in client.get("/", params={"status": "review"}).text
+    assert "second" not in client.get("/", params={"status": "review"}).text
     assert "second" in client.get("/", params={"status": "rejected"}).text
 
 
@@ -140,16 +142,112 @@ def test_move_priority(client: TestClient, db: Path) -> None:
     assert client.post("/clips/1/move", data={"direction": "sideways"}).status_code == 422
 
 
+def raw_get(app: Any, path: str) -> int:
+    """GET ``path`` through the ASGI app without any client-side URL normalisation."""
+    status = 0
+
+    async def run() -> None:
+        nonlocal status
+
+        sent = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal sent
+            if sent:
+                return {"type": "http.disconnect"}
+            sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg: dict[str, Any]) -> None:
+            nonlocal status
+            if msg["type"] == "http.response.start":
+                status = msg["status"]
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+            "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+            "headers": [(b"host", b"127.0.0.1:8765")], "server": ("127.0.0.1", 8765),
+            "client": ("127.0.0.1", 1),
+        }  # fmt: skip
+        await app(scope, receive, send)
+
+    anyio.run(run)
+    return status
+
+
+def test_media_raw_traversal_hits_server_check(db: Path, media: Path) -> None:
+    app = create_app(db, media)
+    assert raw_get(app, "/media/r1/a.mp4") == 200
+    for bad in (
+        "/media/../secret.mp4",
+        "/media/r1/../../secret.mp4",
+        "/media/..%2fsecret.mp4",
+        "/media/%2e%2e/secret.mp4",
+        "/media//etc/hosts",
+    ):
+        assert raw_get(app, bad) == 404, bad
+
+
+def test_media_extension_allowlist(client: TestClient, media: Path) -> None:
+    (media / "x.db").write_bytes(b"sqlite")
+    (media / "x.fit").write_bytes(b"fit")
+    assert client.get("/media/x.db").status_code == 404
+    assert client.get("/media/x.fit").status_code == 404
+    assert client.get("/media/r1/a.jpg").status_code == 200
+
+
+def test_csrf_origin_check(db: Path, media: Path) -> None:
+    c = TestClient(create_app(db, media), base_url="http://127.0.0.1:8765", follow_redirects=False)
+    assert c.post("/clips/1/approve", headers={"Origin": "http://evil.example"}).status_code == 403
+    assert (
+        c.post("/clips/1/approve", headers={"Origin": "http://127.0.0.1:9999"}).status_code == 403
+    )
+    assert (
+        c.post("/clips/1/approve", headers={"Referer": "http://evil.example/x"}).status_code == 403
+    )
+    assert (
+        c.post("/clips/1/approve", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 303
+    )
+    assert (
+        c.post("/clips/1/approve", headers={"Referer": "http://127.0.0.1:8765/"}).status_code == 303
+    )
+    assert c.post("/clips/1/approve").status_code == 303  # no headers: curl/tests
+    assert open_store(db).get_clip(1).status == "approved"
+
+
+def test_blank_caption_clears_final(client: TestClient, db: Path) -> None:
+    client.post("/clips/1/caption", data={"caption": "mine"})
+    client.post("/clips/1/caption", data={"caption": "   "})
+    clip = open_store(db).get_clip(1)
+    assert clip.caption_final is None and clip.caption == "AI <b>draft</b>"
+
+
+def test_permalink_only_http(client: TestClient, db: Path) -> None:
+    st = open_store(db)
+    st.record_post(1, posted_at=T0, permalink="javascript:alert(1)")
+    st.record_post(2, posted_at=T0, permalink="https://instagram.com/reel/x")
+    assert "javascript:" not in client.get("/clips/1").text
+    assert 'href="https://instagram.com/reel/x"' in client.get("/clips/2").text
+
+
+def test_move_uses_tab_statuses(client: TestClient, db: Path) -> None:
+    st = open_store(db)  # review tab = clips 2 (.9), 1 (.5), 3 rendered (.1)
+    client.post("/clips/3/move", data={"direction": "up", "tab": "review"})
+    assert [c.id for c in st.list_clips() if c.status in ("rendered", "queued")] == [2, 1, 3][
+        :0
+    ] + [2, 3, 1]
+
+
 def test_media_served_and_traversal_rejected(client: TestClient) -> None:
     ok = client.get("/media/r1/a.mp4")
     assert ok.status_code == 200 and ok.content == b"fakevideo"
     assert client.get("/media/r1/nope.mp4").status_code == 404
     assert client.get("/media/r1").status_code == 404  # directory
-    for bad in ("../secret.txt", "r1/../../secret.txt", "%2e%2e/secret.txt", "..%2fsecret.txt"):
+    for bad in ("../secret.mp4", "r1/../../secret.mp4", "%2e%2e/secret.mp4", "..%2fsecret.mp4"):
         assert client.get(f"/media/{bad}").status_code == 404, bad
     assert client.get("/media//etc/hosts").status_code == 404
 
 
 def test_media_symlink_escape_rejected(client: TestClient, media: Path, tmp_path: Path) -> None:
-    (media / "link.txt").symlink_to(tmp_path / "secret.txt")
-    assert client.get("/media/link.txt").status_code == 404
+    (media / "link.mp4").symlink_to(tmp_path / "secret.mp4")
+    assert client.get("/media/link.mp4").status_code == 404

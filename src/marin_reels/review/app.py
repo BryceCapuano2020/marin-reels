@@ -6,9 +6,11 @@ connection, so the app is safe under the threadpool. Bind to 127.0.0.1 only: the
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
@@ -17,6 +19,9 @@ from fastapi.templating import Jinja2Templates
 from marin_reels.store import CLIP_STATUSES, Clip, Store, open_store
 
 HERE = Path(__file__).parent
+MEDIA_EXTENSIONS = {".mp4", ".mov", ".jpg", ".jpeg", ".png", ".webp"}
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+log = logging.getLogger(__name__)
 # Tab key -> clip statuses shown. "review" is what still needs a decision.
 TABS: dict[str, tuple[str, ...]] = {
     "review": ("rendered", "queued"),
@@ -77,6 +82,19 @@ def create_app(store_path: Path | str, media_root: Path | str) -> FastAPI:
             store.close()
 
     app = FastAPI(title="MarinReels review", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def csrf_guard(request: Request, call_next: Any) -> Response:
+        """Reject cross-site POSTs: Origin (else Referer), when present, must be a loopback
+        host on the same host:port the request was served on."""
+        if request.method == "POST":
+            source = request.headers.get("origin") or request.headers.get("referer")
+            if source:
+                parts = urlsplit(source)
+                if parts.hostname not in LOOPBACK or parts.netloc != request.headers.get("host"):
+                    return Response("cross-site request rejected", status_code=403)
+        response: Response = await call_next(request)
+        return response
 
     def clip_or_404(store: Store, clip_id: int) -> Clip:
         try:
@@ -170,7 +188,7 @@ def create_app(store_path: Path | str, media_root: Path | str) -> FastAPI:
         store: Store = Depends(get_store),
     ) -> Response:
         clip_or_404(store, clip_id)
-        store.edit_caption(clip_id, caption.strip())
+        store.edit_caption(clip_id, caption.strip() or None)
         return back(request, clip_id, next)
 
     @app.post("/clips/{clip_id}/note")
@@ -191,17 +209,20 @@ def create_app(store_path: Path | str, media_root: Path | str) -> FastAPI:
         request: Request,
         clip_id: int,
         direction: str = Form(...),
+        tab: str | None = Form(None),
         next: str | None = Form(None),
         store: Store = Depends(get_store),
     ) -> Response:
         clip_or_404(store, clip_id)
         if direction not in ("up", "down"):
             raise HTTPException(422, "direction must be up or down")
-        store.move_rank(clip_id, direction)
+        store.move_rank(clip_id, direction, TABS.get(tab or ""))
         return back(request, clip_id, next)
 
     @app.get("/media/{path:path}")
     def media(path: str) -> FileResponse:
+        if Path(path).suffix.lower() not in MEDIA_EXTENSIONS:
+            raise HTTPException(404, "not found")
         try:
             full = (root / path).resolve()
             full.relative_to(root)
@@ -222,5 +243,8 @@ def serve(
 ) -> None:
     """Run the review page with uvicorn (blocking). Local use only: there is no auth."""
     import uvicorn
+
+    if host not in LOOPBACK:
+        log.warning("review page has no auth but is binding to %s; use 127.0.0.1", host)
 
     uvicorn.run(create_app(store_path, media_root), host=host, port=port, log_level="info")

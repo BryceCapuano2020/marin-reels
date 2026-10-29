@@ -241,7 +241,7 @@ def test_metrics_and_posts_needing_metrics(st: Store) -> None:
 
     assert st.posts_needing_metrics(T0 + timedelta(hours=5)) == []
     assert [b for _, b in st.posts_needing_metrics(T0 + timedelta(days=1))] == ["1d"]
-    assert [b for _, b in st.posts_needing_metrics(T0 + timedelta(days=8))] == ["1d", "7d"]
+    assert [b for _, b in st.posts_needing_metrics(T0 + timedelta(days=8))] == ["7d"]  # 1d stale
 
     st.record_metrics(
         Metrics(post.id, "1d", T0 + timedelta(days=1), views=100, reach=80, raw={"a": 1}, saves=3)
@@ -271,11 +271,12 @@ def test_weights(st: Store) -> None:
 
 def test_transaction_rolls_back(st: Store) -> None:
     st.add_ride(Ride(id="r", folder="f"))
+    st.add_moments("r", [moment("stop", 5)])
     bad = Moment("climb", T0, T0, 0, 1, 0.5, tags={})
     object.__setattr__(bad, "score", None)  # violates NOT NULL mid-batch
     with pytest.raises(sqlite3.IntegrityError):
         st.add_moments("r", [moment(), bad])
-    assert st.list_moments("r") == []
+    assert [m.kind for m in st.list_moments("r")] == ["stop"]  # original batch survived
 
 
 def test_move_rank(st: Store) -> None:
@@ -291,3 +292,87 @@ def test_move_rank(st: Store) -> None:
     assert not st.move_rank(other.id, "up")  # only peers with the same status count
     with pytest.raises(ValueError):
         st.move_rank(ids[0], "left")
+
+
+def test_move_rank_ties_and_near_ties(st: Store) -> None:
+    rid, _ = seeded(st)
+    a, b, c = (st.add_clip(rid, rank_score=0.5, status="queued").id for _ in range(3))
+    assert [x.id for x in st.list_clips("queued")] == [a, b, c]
+    assert st.move_rank(c, "up")
+    assert [x.id for x in st.list_clips("queued")] == [a, c, b]  # one place, not two
+    assert st.move_rank(a, "down")
+    assert [x.id for x in st.list_clips("queued")] == [c, a, b]
+    assert st.move_rank(b, "up")
+    assert [x.id for x in st.list_clips("queued")] == [c, b, a]
+
+    d, e, f = (st.add_clip(rid, rank_score=0.7 - i * 1e-9, status="approved").id for i in range(3))
+    assert st.move_rank(f, "up")
+    assert [x.id for x in st.list_clips("approved")] == [d, f, e]
+    assert st.move_rank(d, "down")
+    assert [x.id for x in st.list_clips("approved")] == [f, d, e]
+
+
+def test_move_rank_mixed_statuses(st: Store) -> None:
+    rid, _ = seeded(st)
+    r1 = st.add_clip(rid, rank_score=0.9, status="rendered").id
+    q1 = st.add_clip(rid, rank_score=0.8, status="queued").id
+    r2 = st.add_clip(rid, rank_score=0.7, status="rendered").id
+    ap = st.add_clip(rid, rank_score=0.75, status="approved").id
+    view = ("rendered", "queued")
+
+    def visible() -> list[int]:
+        return [x.id for x in st.list_clips() if x.status in view]
+
+    assert visible() == [r1, q1, r2]
+    assert st.move_rank(r2, "up", view)
+    assert visible() == [r1, r2, q1]  # one visible row, despite the approved clip between
+    assert st.move_rank(r1, "down", view)
+    assert visible() == [r2, r1, q1]
+    assert not st.move_rank(q1, "down", view)
+    with pytest.raises(ValueError):
+        st.move_rank(ap, "up", view)  # not part of that view
+
+
+def test_failed_posts_hit_cap(tmp_path: Path) -> None:
+    st = open_store(tmp_path / "c.db", max_post_attempts=2)
+    rid, _ = seeded(st)
+    a = st.add_clip(rid, rank_score=0.9)
+    b = st.add_clip(rid, rank_score=0.1)
+    st.approve(a.id)
+    st.approve(b.id)
+    st.record_post(a.id, posted_at=T0, error="x")
+    nxt = st.next_clip_to_post()
+    assert nxt is not None and nxt.id == a.id and st.get_clip(a.id).status == "approved"
+    st.record_post(a.id, posted_at=T0, error="")  # empty string is still an error
+    assert st.get_clip(a.id).status == "failed"
+    nxt = st.next_clip_to_post()
+    assert nxt is not None and nxt.id == b.id  # queue not blocked
+    assert open_store(tmp_path / "d.db").max_post_attempts == 3
+
+
+def test_missing_clip_raises(st: Store) -> None:
+    with pytest.raises(KeyError):
+        st.add_note(999, "x")
+    with pytest.raises(KeyError):
+        st.record_post(999, posted_at=T0)
+
+
+def test_clear_caption(st: Store) -> None:
+    rid, _ = seeded(st)
+    c = st.add_clip(rid, caption_draft="d")
+    st.edit_caption(c.id, "mine")
+    st.edit_caption(c.id, "")
+    got = st.get_clip(c.id)
+    assert got.caption_final is None and got.caption == "d"
+
+
+def test_metrics_window_and_naive(st: Store) -> None:
+    rid, _ = seeded(st)
+    clip = st.add_clip(rid)
+    st.record_post(clip.id, posted_at=T0)
+    assert [b for _, b in st.posts_needing_metrics(T0 + timedelta(days=3))] == ["1d"]
+    assert st.posts_needing_metrics(T0 + timedelta(days=3, hours=1)) == []  # 1d stale
+    assert [b for _, b in st.posts_needing_metrics(T0 + timedelta(days=8))] == ["7d"]
+    assert st.posts_needing_metrics(T0 + timedelta(days=11)) == []
+    with pytest.raises(ValueError, match="naive"):
+        st.posts_needing_metrics(datetime(2026, 11, 1))

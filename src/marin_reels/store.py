@@ -112,6 +112,10 @@ CREATE TABLE ranking_weights (
 """
 
 MIGRATIONS: list[str] = [_V1]
+RANK_EPS = 1e-6  # smallest rank gap move_rank leaves between neighbours
+DEFAULT_MAX_POST_ATTEMPTS = 3
+# How long after posting a bucket may still be captured; later it is skipped.
+BUCKET_WINDOWS: dict[str, timedelta] = {"1d": timedelta(days=3), "7d": timedelta(days=10)}
 
 
 def utcnow() -> datetime:
@@ -282,8 +286,11 @@ def _post(r: sqlite3.Row) -> Post:
 
 
 class Store:
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, max_post_attempts: int = DEFAULT_MAX_POST_ATTEMPTS
+    ) -> None:
         self._conn = conn
+        self.max_post_attempts = max_post_attempts
 
     def close(self) -> None:
         self._conn.close()
@@ -386,7 +393,11 @@ class Store:
     # --- moments -----------------------------------------------------------------------
 
     def add_moments(self, ride_id: str, moments: Sequence[Moment]) -> list[int]:
-        """Replace the ride's moments with ``moments``. Clips keep their rows (moment_id nulls)."""
+        """Replace all of the ride's moments with ``moments`` (delete and reinsert, new ids).
+
+        Clips keep their rows but their ``moment_id`` becomes null, so re-detecting moments
+        after clips exist orphans them; fine for now.
+        """
         now = _ts(utcnow())
         ids: list[int] = []
         with self._tx() as c:
@@ -540,7 +551,9 @@ class Store:
     def reject(self, clip_id: int) -> None:
         self.set_clip_status(clip_id, "rejected")
 
-    def edit_caption(self, clip_id: int, caption: str) -> None:
+    def edit_caption(self, clip_id: int, caption: str | None) -> None:
+        """Set the final caption; ``None`` (or empty) clears it so the AI draft is used."""
+        caption = caption or None
         self._update("clips", clip_id, {"caption_final": caption})
 
     def set_rank_score(self, clip_id: int, rank_score: float) -> None:
@@ -555,22 +568,39 @@ class Store:
             if cur.rowcount == 0:
                 raise KeyError(f"no clip {clip_id}")
 
-    def move_rank(self, clip_id: int, direction: str) -> bool:
-        """Move a clip one place up or down among clips with the same status.
+    def move_rank(
+        self, clip_id: int, direction: str, statuses: Sequence[str] | None = None
+    ) -> bool:
+        """Move a clip exactly one place up or down among clips with a status in ``statuses``
+        (default: the clip's own status), i.e. the rows visible together in a list.
 
-        Sets ``rank_adjust`` just past the neighbour's effective rank. Returns False when the
-        clip is already at that end of the list.
+        The clip and its neighbour swap places; effective ranks are then nudged just enough
+        to keep the order strict, so ties and near-ties still move one row. Returns False when
+        the clip is already at that end.
         """
         if direction not in ("up", "down"):
             raise ValueError("direction must be 'up' or 'down'")
         clip = self.get_clip(clip_id)
-        peers = self.list_clips(status=clip.status)  # best rank first
-        i = next(n for n, c in enumerate(peers) if c.id == clip_id)
+        wanted = tuple(statuses) if statuses is not None else (clip.status,)
+        peers = [c for c in self.list_clips() if c.status in wanted]  # best rank first
+        i = next((n for n, c in enumerate(peers) if c.id == clip_id), None)
+        if i is None:
+            raise ValueError("clip is not in the given statuses")
         j = i - 1 if direction == "up" else i + 1
         if j < 0 or j >= len(peers):
             return False
-        eps = 1e-3 if direction == "up" else -1e-3
-        self.adjust_rank(clip_id, peers[j].rank - clip.rank + eps)
+        order = list(peers)
+        order[i], order[j] = order[j], order[i]
+        new = [c.rank for c in peers]  # descending slot values, kept in place
+        for n in range(1, len(new)):
+            new[n] = min(new[n], new[n - 1] - RANK_EPS)
+        with self._tx() as c:
+            for moved, value in zip(order, new, strict=True):
+                if abs(value - moved.rank) > 1e-12:
+                    c.execute(
+                        "UPDATE clips SET rank_adjust = rank_adjust + ?, updated_at=? WHERE id=?",
+                        (value - moved.rank, _ts(utcnow()), moved.id),
+                    )
         return True
 
     def update_clip_features(self, clip_id: int, features: Mapping[str, Any]) -> None:
@@ -584,6 +614,7 @@ class Store:
         body = body.strip()
         if not body:
             raise ValueError("empty note")
+        self.get_clip(clip_id)  # KeyError if missing
         now = _ts(utcnow())
         with self._tx() as c:
             cur = c.execute(
@@ -603,7 +634,11 @@ class Store:
     # --- posting -----------------------------------------------------------------------
 
     def next_clip_to_post(self) -> Clip | None:
-        """Highest-ranked approved clip that has not been posted."""
+        """Highest-ranked approved clip that has not been posted.
+
+        Clips that failed too many times are set to ``failed`` by :meth:`record_post`, so they
+        drop out of the queue until re-approved by hand.
+        """
         r = self._conn.execute(
             """SELECT * FROM clips WHERE status='approved'
                  AND id NOT IN (SELECT clip_id FROM posts WHERE status='posted')
@@ -622,9 +657,11 @@ class Store:
         is_trial: bool = False,
         error: str | None = None,
     ) -> Post:
-        """Record a publish attempt. ``error`` set means failed: the clip stays approved so a
-        later run can retry; otherwise the clip becomes ``posted``."""
-        status = "failed" if error else "posted"
+        """Record a publish attempt. ``error`` not None means failed: the clip stays approved
+        for a retry until it has ``max_post_attempts`` failed posts, then becomes ``failed``;
+        otherwise the clip becomes ``posted``."""
+        self.get_clip(clip_id)  # KeyError if missing
+        status = "failed" if error is not None else "posted"
         now = _ts(utcnow())
         with self._tx() as c:
             cur = c.execute(
@@ -648,6 +685,14 @@ class Store:
                 c.execute(
                     "UPDATE clips SET status='posted', updated_at=? WHERE id=?", (now, clip_id)
                 )
+            else:
+                n_failed = c.execute(
+                    "SELECT COUNT(*) FROM posts WHERE clip_id=? AND status='failed'", (clip_id,)
+                ).fetchone()[0]
+                if n_failed >= self.max_post_attempts:
+                    c.execute(
+                        "UPDATE clips SET status='failed', updated_at=? WHERE id=?", (now, clip_id)
+                    )
         return self.get_post(post_id)
 
     def get_post(self, post_id: int) -> Post:
@@ -728,14 +773,21 @@ class Store:
         ]
 
     def posts_needing_metrics(self, now: datetime) -> list[tuple[Post, str]]:
-        """(post, bucket) pairs that are old enough for a bucket but have no metrics for it."""
+        """(post, bucket) pairs that are old enough for a bucket but have no metrics for it.
+
+        A bucket is only offered while still fresh (``BUCKET_WINDOWS``: the 1d bucket until the
+        post is 3 days old, 7d until 10 days); stale ones are skipped rather than recorded
+        with the wrong age.
+        """
+        _ts(now)  # reject naive datetimes
         out: list[tuple[Post, str]] = []
         for post in self.list_posts():
             if post.status != "posted":
                 continue
             have = {m.age_bucket for m in self.get_metrics(post.id)}
-            for bucket, age in AGE_BUCKETS.items():
-                if bucket not in have and post.posted_at + age <= now:
+            age = now - post.posted_at
+            for bucket, min_age in AGE_BUCKETS.items():
+                if bucket not in have and min_age <= age <= BUCKET_WINDOWS[bucket]:
                     out.append((post, bucket))
         return out
 
@@ -799,8 +851,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("COMMIT")
 
 
-def open_store(path: Path | str) -> Store:
-    """Open (creating directories and schema as needed) the SQLite store at ``path``."""
+def open_store(path: Path | str, max_post_attempts: int = DEFAULT_MAX_POST_ATTEMPTS) -> Store:
+    """Open (creating directories and schema as needed) the SQLite store at ``path``.
+
+    ``max_post_attempts``: failed publish attempts after which a clip is marked ``failed``.
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(p, isolation_level=None, timeout=30, check_same_thread=False)
@@ -808,4 +863,4 @@ def open_store(path: Path | str) -> Store:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     _migrate(conn)
-    return Store(conn)
+    return Store(conn, max_post_attempts)

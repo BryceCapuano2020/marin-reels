@@ -32,11 +32,13 @@
       <div class="actions">
         <form method="post" action="/clips/{{ c.id }}/move">
           <input type="hidden" name="next" value="/?status={{ tab }}">
+          <input type="hidden" name="tab" value="{{ tab }}">
           <input type="hidden" name="direction" value="up">
           <button class="sm" title="Move up" aria-label="Move up">&uarr;</button>
         </form>
         <form method="post" action="/clips/{{ c.id }}/move">
           <input type="hidden" name="next" value="/?status={{ tab }}">
+          <input type="hidden" name="tab" value="{{ tab }}">
           <input type="hidden" name="direction" value="down">
           <button class="sm" title="Move down" aria-label="Move down">&darr;</button>
         </form>

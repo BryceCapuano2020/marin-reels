@@ -19,8 +19,8 @@ import numpy.typing as npt
 import pandas as pd
 
 from marin_reels.fit import FitRide
-from marin_reels.moments import _hysteresis, _merge_close
 from marin_reels.overlays.config import OverlayConfig
+from marin_reels.runs import hysteresis, merge_close
 from marin_reels.spots import distance_to_spot_m
 
 FloatArray = npt.NDArray[np.float64]
@@ -63,10 +63,10 @@ class RideContext:
     route_lat: FloatArray
     route_lon: FloatArray
 
-    def climb_at(self, elapsed: float) -> Climb | None:
-        """The climb in progress (start <= elapsed < top), if any."""
+    def climb_at(self, elapsed: float, slack_s: float = 0.0) -> Climb | None:
+        """The climb in progress (start <= elapsed < top + slack), if any."""
         for c in self.climbs:
-            if c.start_elapsed <= elapsed < c.top_elapsed:
+            if c.start_elapsed <= elapsed < c.top_elapsed + slack_s:
                 return c
         return None
 
@@ -225,8 +225,8 @@ def detect_climbs(ride: FitRide, cfg: OverlayConfig) -> list[Climb]:
     dist = _col(df, "distance_m")
     lat, lon = _col(df, "lat"), _col(df, "lon")
     brk = [bool(x > cfg.climb_break_gap_s) for x in _col(df, "dt_s")]
-    runs = _hysteresis(grade.tolist(), cfg.climb_enter_pct, cfg.climb_exit_pct, brk)
-    runs = _merge_close(runs, t, cfg.climb_merge_gap_s, brk)
+    runs = hysteresis(grade.tolist(), cfg.climb_enter_pct, cfg.climb_exit_pct, brk)
+    runs = merge_close(runs, t, cfg.climb_merge_gap_s, brk)
     out: list[Climb] = []
     for i, j in runs:
         if t[j] - t[i] < cfg.climb_min_s:

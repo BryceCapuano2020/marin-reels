@@ -24,7 +24,7 @@ from PIL import Image
 
 from marin_reels.overlays.canvas import DIM, PANEL, RGBA, TRACK, WHITE, Canvas, Point
 from marin_reels.overlays.config import WIDGET_NAMES, OverlayConfig
-from marin_reels.overlays.telemetry import FrameState, finite
+from marin_reels.overlays.telemetry import Climb, FrameState, finite
 
 Size = tuple[int, int]
 
@@ -51,6 +51,9 @@ class Widget:
     name: ClassVar[str]
     size: ClassVar[Size]  # design units
     slots: ClassVar[tuple[str, ...]] = ("top", "bottom")
+    # Left inset of unboxed widgets: room for the text shadow, which would otherwise be cut
+    # off at the layer edge. The renderer shifts the layer left by this much.
+    pad_x: ClassVar[int] = 0
 
     def __init__(self, cfg: OverlayConfig) -> None:
         self.cfg = cfg
@@ -90,10 +93,12 @@ class Widget:
 
     def render(self, s: FrameState, scale: float, font_path: str | None) -> Image.Image:
         """RGBA image of the widget at output scale for state ``s``."""
+        ctx_key = (scale, font_path)
         key = self.frame_key(s)
+        key = None if key is None else (ctx_key, key)
         if key is not None and key == self._frame_key and self._frame is not None:
             return self._frame
-        skey = self.static_key(s)
+        skey = (ctx_key, self.static_key(s))
         if self._static is None or skey != self._static_key:
             c = Canvas(*self.size, scale=scale, font_path=font_path)
             self.draw_static(c, s)
@@ -126,7 +131,8 @@ class _Threshold(Widget):
 
 class SpeedWidget(_Threshold):
     name = "speed"
-    size = (520, 250)
+    size = (580, 250)
+    pad_x = 40
     slots = ("top", "bottom")
 
     def signal(self, s: FrameState) -> float:
@@ -140,15 +146,17 @@ class SpeedWidget(_Threshold):
 
     def draw(self, c: Canvas, s: FrameState, t: float) -> None:
         txt = str(round(s.speed_kmh)) if finite(s.speed_kmh) else "--"
-        w = c.text(0, 190, txt, 200)
+        p = self.pad_x
+        w = c.text(p, 190, txt, 200)
         x = max(w, c.text_width("00", 200)) + 18
-        c.text(x, 190, "km/h", 62, DIM)
-        c.rrect((6, 218, 106, 226), 4, self.accent)
+        c.text(p + x, 190, "km/h", 62, DIM)
+        c.rrect((p + 6, 218, p + 106, 226), 4, self.accent)
 
 
 class GradeWidget(_Threshold):
     name = "grade"
-    size = (460, 260)
+    size = (500, 260)
+    pad_x = 40
     slots = ("top", "bottom")
 
     def signal(self, s: FrameState) -> float:
@@ -161,15 +169,17 @@ class GradeWidget(_Threshold):
         return round(s.grade_pct, 1) if finite(s.grade_pct) else None
 
     def draw(self, c: Canvas, s: FrameState, t: float) -> None:
-        c.text(4, 52, "GRADE", 46, self.accent)
+        p = self.pad_x
+        c.text(p + 4, 52, "GRADE", 46, self.accent)
         txt = f"{s.grade_pct:.1f}" if finite(s.grade_pct) else "--"
-        w = c.text(0, 218, txt, 180)
-        c.text(w + 8, 218, "%", 84, DIM)
+        w = c.text(p, 218, txt, 180)
+        c.text(p + w + 8, 218, "%", 84, DIM)
 
 
 class HeartRateWidget(_Threshold):
     name = "heart_rate"
-    size = (460, 210)
+    size = (500, 210)
+    pad_x = 40
     slots = ("top", "bottom")
 
     def signal(self, s: FrameState) -> float:
@@ -182,10 +192,11 @@ class HeartRateWidget(_Threshold):
     def draw(self, c: Canvas, s: FrameState, t: float) -> None:
         frac = s.hr_phase % 1.0 if finite(s.hr_phase) else 0.0
         pulse = 1.0 + 0.24 * math.exp(-7.0 * frac)
-        _heart(c, 62, 100, 3.7 * pulse, self.accent)
+        p = self.pad_x
+        _heart(c, p + 62, 100, 3.7 * pulse, self.accent)
         txt = str(round(s.hr_bpm)) if finite(s.hr_bpm) else "--"
-        w = c.text(150, 148, txt, 150)
-        c.text(150 + max(w, c.text_width("000", 150)) + 14, 148, "bpm", 50, DIM)
+        w = c.text(p + 150, 148, txt, 150)
+        c.text(p + 150 + max(w, c.text_width("000", 150)) + 14, 148, "bpm", 50, DIM)
 
 
 def _heart(c: Canvas, cx: float, cy: float, u: float, fill: RGBA) -> None:
@@ -246,6 +257,10 @@ class ElevationProfileWidget(Widget):
     slots = ("bottom", "top")
     PLOT = (40.0, 100.0, 800.0, 262.0)  # x0, y0, x1, y1
 
+    def _climb(self, s: FrameState) -> Climb | None:
+        """The climb being drawn; stays valid through the fade-out just after the top."""
+        return s.ctx.climb_at(s.elapsed, self.cfg.fade_s + 0.5)
+
     def enter(self, s: FrameState) -> bool:
         c = s.ctx.climb_at(s.elapsed)
         return c is not None and c.top_elapsed - s.elapsed > self.cfg.elev_min_remaining_s
@@ -254,7 +269,7 @@ class ElevationProfileWidget(Widget):
         return s.ctx.climb_at(s.elapsed) is None
 
     def static_key(self, s: FrameState) -> Hashable:
-        c = s.ctx.climb_at(s.elapsed)
+        c = self._climb(s)
         return None if c is None else c.start_elapsed
 
     def _xy(self, d: np.ndarray, a: np.ndarray, d_max: float, lo: float, hi: float) -> list[Point]:
@@ -263,17 +278,17 @@ class ElevationProfileWidget(Widget):
         ys = y1 - (a - lo) / max(hi - lo, 1.0) * (y1 - y0)
         return [(float(x), float(y)) for x, y in zip(xs, ys, strict=True)]
 
-    def _scale(self, s: FrameState) -> tuple[float, float, float]:
-        cl = s.ctx.climb_at(s.elapsed) or s.ctx.climbs[0]
+    @staticmethod
+    def _scale(cl: Climb) -> tuple[float, float, float]:
         lo, hi = float(cl.alt_m.min()), float(cl.alt_m.max())
         pad = max((hi - lo) * 0.12, 3.0)
         return float(cl.dist_m[-1]), lo - pad, hi + pad
 
     def draw_static(self, c: Canvas, s: FrameState) -> None:
-        if not s.ctx.climbs:
+        cl = self._climb(s)
+        if cl is None:
             return
-        cl = s.ctx.climb_at(s.elapsed) or s.ctx.climbs[0]
-        d_max, lo, hi = self._scale(s)
+        d_max, lo, hi = self._scale(cl)
         x0, _y0, x1, y1 = self.PLOT
         c.rrect((0, 0, 840, 300), 40, PANEL)
         pts = self._xy(cl.dist_m, cl.alt_m, d_max, lo, hi)
@@ -281,10 +296,10 @@ class ElevationProfileWidget(Widget):
         c.line(pts, 4, (255, 255, 255, 120))
 
     def draw(self, c: Canvas, s: FrameState, t: float) -> None:
-        if not s.ctx.climbs:
+        cl = self._climb(s)
+        if cl is None:
             return
-        cl = s.ctx.climb_at(s.elapsed) or s.ctx.climbs[0]
-        d_max, lo, hi = self._scale(s)
+        d_max, lo, hi = self._scale(cl)
         x0, _y0, _x1, y1 = self.PLOT
         d_now = min(max(s.dist_m - cl.start_dist_m, 0.0), d_max) if finite(s.dist_m) else 0.0
         m = cl.dist_m <= d_now
@@ -452,17 +467,19 @@ class SummitCardWidget(Widget):
             return False
         return cl.name is not None or not self.cfg.summit_requires_name
 
+    def _shown(self, s: FrameState) -> Climb | None:
+        """The climb on the card; stays valid through the fade-out after the cap."""
+        return s.ctx.summit_at(s.elapsed, self.cfg.summit_max_after_s + self.cfg.fade_s + 0.5)
+
     def static_key(self, s: FrameState) -> Hashable:
-        cl = s.ctx.summit_at(s.elapsed, self.cfg.summit_max_after_s)
+        cl = self._shown(s)
         return None if cl is None else cl.top_elapsed
 
     def frame_key(self, s: FrameState) -> Hashable:
         return self.static_key(s)
 
     def draw(self, c: Canvas, s: FrameState, t: float) -> None:
-        cl = s.ctx.summit_at(s.elapsed, self.cfg.summit_max_after_s) or (
-            s.ctx.climbs[0] if s.ctx.climbs else None
-        )
+        cl = self._shown(s)
         if cl is None:
             return
         c.rrect((0, 0, 800, 330), 40, PANEL)

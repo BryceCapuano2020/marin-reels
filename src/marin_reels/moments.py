@@ -32,11 +32,11 @@ import numpy as np
 import numpy.typing as npt
 
 from marin_reels.fit import FitRide
+from marin_reels.runs import Run, hysteresis, merge_close
 from marin_reels.spots import SPOTS, Spot, distance_to_spot_m
 
 FloatArray = npt.NDArray[np.float64]
 Tag = float | str
-Run = tuple[int, int]  # inclusive row range
 
 KINDS = (
     "fast_descent",
@@ -141,45 +141,6 @@ class Moment:
 
 def _clip01(x: float) -> float:
     return 0.0 if math.isnan(x) else min(max(x, 0.0), 1.0)
-
-
-def _hysteresis(v: list[float], enter: float, exit_: float, brk: list[bool]) -> list[Run]:
-    """Runs where ``v`` rose above ``enter`` and stayed at or above ``exit_``."""
-    runs: list[Run] = []
-    start: int | None = None
-    for i, x in enumerate(v):
-        if start is not None and brk[i]:
-            runs.append((start, i - 1))
-            start = None
-        if start is None:
-            if x > enter:
-                s = i
-                while s > 0 and not brk[s] and v[s - 1] >= exit_:
-                    s -= 1
-                start = s
-        elif not x >= exit_:  # also true for NaN
-            runs.append((start, i - 1))
-            start = None
-    if start is not None:
-        runs.append((start, len(v) - 1))
-    return runs
-
-
-def _merge_close(
-    runs: list[Run], t: FloatArray, gap_s: float, brk: list[bool] | None = None
-) -> list[Run]:
-    """Merge runs closer than ``gap_s``; never across a recording break if ``brk`` is given."""
-    out: list[Run] = []
-    for r in runs:
-        if (
-            out
-            and t[r[0]] - t[out[-1][1]] <= gap_s
-            and not (brk is not None and any(brk[out[-1][1] + 1 : r[0] + 1]))
-        ):
-            out[-1] = (out[-1][0], r[1])
-        else:
-            out.append(r)
-    return out
 
 
 class _Detector:
@@ -299,8 +260,8 @@ class _Detector:
         merge_gap_s: float,
         min_s: float,
     ) -> list[Run]:
-        runs = _hysteresis(values.tolist(), enter, exit_, self.brk)
-        runs = _merge_close(runs, self.t, merge_gap_s, self.brk)
+        runs = hysteresis(values.tolist(), enter, exit_, self.brk)
+        runs = merge_close(runs, self.t, merge_gap_s, self.brk)
         return [r for r in runs if self.t[r[1]] - self.t[r[0]] >= min_s]
 
     def _emit_run(
@@ -448,7 +409,7 @@ class _Detector:
                 elif start is not None:
                     runs.append((start, i - 1))
                     start = None
-            for i, j in _merge_close(runs, self.t, c.spot_merge_gap_s):
+            for i, j in merge_close(runs, self.t, c.spot_merge_gap_s):
                 seg = np.where(inside[i : j + 1], d[i : j + 1], np.inf)
                 near = int(np.argmin(seg)) + i
                 c0, c1 = float(self.t[i]), float(self.t[j])

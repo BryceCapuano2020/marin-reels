@@ -245,24 +245,26 @@ def test_short_dropout_is_interpolated() -> None:
 
 
 def test_safe_zone_and_slots() -> None:
-    cfg = OverlayConfig(normal_power_w=250.0)
+    cfg = OverlayConfig(normal_power_w=250.0, summit_requires_name=False)
     ride = make_ride(CLIMB + [Seg(20, 60 * KMH, 0, power=900, hr=180)], lat_lon=(37.0, -122.0))
     plan = build_plan(ride, at(20), at(300), 30, cfg)
+    top = plan.ctx.climbs[0].top_elapsed
     comp = _Compositor(plan, (1080, 1920))
     layout = Layout(cfg)
     x0, y0, x1, y1 = layout.safe_box()
     assert (y0, 1920 - y1, 1080 - x1) == (220, 420, 140)
-    mid = plan.tel.n // 2
-    k = plan.tel.pre + mid
-    s = plan.tel.state(k, plan.ctx, cfg)
     boxes = []
     for name in WIDGET_NAMES:
+        # a frame where the widget has something to show
+        e = {"summit_card": top + 2, "elevation_profile": top - 20}.get(name, top + 10)
+        mid = int((e - plan.tel.e[plan.tel.pre]) * 30)
+        s = plan.tel.state(plan.tel.pre + mid, plan.ctx, cfg)
         for slot in ("top", "bottom"):
             img = plan.widgets[name].render(s, 1.0, None)
             frame = comp.draw(mid, [(name, slot, 1.0)])
             a = frame[..., 3]
             assert a[:y0].max() == 0 and a[y1:].max() == 0 and a[:, x1:].max() == 0
-            assert a.max() > 0 or name in ("elevation_profile",)
+            assert a.max() > 0
             ox, oy = layout.origin(slot, *img.size)
             boxes.append((slot, oy, oy + img.size[1]))
             assert oy >= y0 and oy + img.size[1] <= y1 and ox + img.size[0] <= x1
@@ -362,3 +364,76 @@ def test_real_ride_preview(tmp_path: Path) -> None:
         30,
     )
     assert any(s.widget == "speed" for s in segs)
+
+
+def test_hysteresis_seeded_from_preroll() -> None:
+    # fast (55), then 45 km/h (between exit and enter) when the clip starts
+    ride = make_ride([Seg(40, 55 * KMH), Seg(40, 45 * KMH)])
+    segs = segs_of(plan_overlays(ride, at(45), at(70), 30, only("speed")), "speed")
+    assert len(segs) == 1 and segs[0].start_frame == 0
+
+
+def test_elevation_and_summit_use_their_own_climb_through_fade_out() -> None:
+    # a small climb first, then a bigger one: never fall back to the first climb
+    ride = make_ride(
+        [
+            Seg(10, 6, 0),
+            Seg(170, 5, 4.0),
+            Seg(40, 6, -2),
+            Seg(20, 6, 0),
+            Seg(200, 5, 6.0),
+            Seg(40, 6, -1),
+        ],
+        lat_lon=(37.0, -122.0),
+    )
+    cfg = OverlayConfig(summit_requires_name=False)
+    plan = build_plan(ride, at(180), at(500), 30, cfg)
+    c1 = plan.ctx.climbs[-1]
+    assert len(plan.ctx.climbs) == 2 and c1.gain_m > plan.ctx.climbs[0].gain_m * 1.5
+    elev = segs_of(plan.segments, "elevation_profile")
+    assert elev and elev[-1].fade_out
+    w = plan.widgets["elevation_profile"]
+    for f in (elev[-1].end_frame - 1, elev[-1].end_frame - 3):  # fade-out frames
+        s = plan.tel.state(plan.tel.pre + f, plan.ctx, cfg)
+        assert w._climb(s) is c1  # type: ignore[attr-defined]
+    summ = plan.widgets["summit_card"]
+    s = plan.tel.state(
+        plan.tel.pre + int((c1.top_elapsed + 30.5 - plan.tel.e[plan.tel.pre]) * 30), plan.ctx, cfg
+    )
+    assert summ._shown(s) is c1  # type: ignore[attr-defined]
+    only_first = plan.ctx.summit_at(plan.ctx.climbs[0].top_elapsed + 1, 30)
+    assert only_first is plan.ctx.climbs[0]
+
+
+@pytest.mark.skipif(not _has_ffmpeg(), reason="ffmpeg not installed")
+def test_render_clip_composites_overlay_track(tmp_path: Path) -> None:
+    from marin_reels.render import ClipSpec, RenderConfig, render_clip
+
+    src = tmp_path / "src.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=gray:s=640x320:r=30:d=3",
+         "-pix_fmt", "yuv420p", str(src)],
+        check=True,
+    )  # fmt: skip
+    cfg = RenderConfig(width=216, height=384, preset="ultrafast", crf=30)
+    ride = make_ride([Seg(10, 60 * KMH)], lat_lon=(37.0, -122.0))
+    track = tmp_path / "ov.mov"
+    render_overlay_track(ride, at(1), at(3), track, size=(216, 384), config=only("speed"))
+    plain = render_clip(ClipSpec(src, 0.5, 2.5, tmp_path / "plain.mp4", config=cfg))
+    withov = render_clip(
+        ClipSpec(src, 0.5, 2.5, tmp_path / "ov.mp4", overlay_track=track, config=cfg)
+    )
+
+    def frame(video: Path, name: str) -> np.ndarray:
+        png = tmp_path / f"{name}.png"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-ss", "1.2", "-i", str(video), "-frames:v", "1", str(png)],  # noqa: E501
+            check=True,
+        )  # fmt: skip
+        return np.asarray(Image.open(png).convert("L")).astype(int)
+
+    a, b = frame(plain, "a"), frame(withov, "b")
+    lay = Layout(OverlayConfig(), 216, 384)
+    x0, y0, x1, y1 = lay.safe_box()
+    assert np.abs(a - b)[y0:y1, :x1].max() > 60  # widget pixels (white text) are visible
+    assert np.abs(a - b)[:y0].max() <= 4 and np.abs(a - b)[y1:].max() <= 4  # untouched elsewhere

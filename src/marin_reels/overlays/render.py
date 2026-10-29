@@ -74,6 +74,7 @@ class _Compositor:
             arr = np.asarray(img)
             h, w = arr.shape[:2]
             x, y = self.layout.origin(slot, w, h)
+            x = max(x - round(plan.widgets[name].pad_x * k), 0)
             y += round(cfg.fade_rise_px * k * (1 - alpha))
             y = min(y, self.size[1] - h)
             region = self.buf[y : y + h, x : x + w]

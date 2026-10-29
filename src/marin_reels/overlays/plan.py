@@ -141,6 +141,13 @@ def _schedule(plan: Plan) -> list[Segment]:
         sh = shown.pop(name)
         out.append(Segment(name, sh.slot, sh.start, end, fps, fade_out))
 
+    # Seed the hysteresis from the pre-roll, so a widget that was already on just before
+    # the clip starts (e.g. speed 45 km/h after being above 50) is on at frame 0.
+    for k in range(tel.pre):
+        s = tel.state(k, plan.ctx, cfg)
+        for n in names:
+            act[n] = plan.widgets[n].active(act[n], s)
+
     for f in range(tel.n):
         s = tel.state(tel.pre + f, plan.ctx, cfg)
         # Hysteresis runs for every widget every frame, shown or not, so a widget that

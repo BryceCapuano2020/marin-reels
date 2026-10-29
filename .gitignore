@@ -25,3 +25,7 @@ dist/
 
 data/
 !.env.example
+
+# Claude Code local state
+.claude/worktrees/
+.claude/settings.local.json

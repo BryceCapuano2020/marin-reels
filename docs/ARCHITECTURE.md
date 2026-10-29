@@ -30,7 +30,7 @@ $MARIN_REELS_HOME (default: current dir)       # see marin_reels.paths
 | Captions | `captions.py` | `CaptionWriter.draft(CaptionContext) -> CaptionDraft` (Gemini with template fallback; fake in tests); `load_style_examples(store)` for few-shot |
 | Gemini plumbing | `gemini.py` | shared config (model, prices), retries, cost logging; key from `GEMINI_API_KEY` |
 | Publish | `publish/` | Instagram Graph API client + daily job (daily guard, slot rotation, skip on empty queue); `--dry-run` |
-| Learning | `learning/` | insights pull, feature log, weight retune, weekly report |
+| Learning | `learning/` | `run_weekly(store, now, out_dir)`: ridge-shrunk weight retune (`save_weights`: nested `scoring` + `ranker`, flat scoring keys mirrored), `rerank_queue`, trial-experiment comparison, weekly Markdown/HTML report; feature schema in `learning/features.py` |
 
 ### Render conventions
 

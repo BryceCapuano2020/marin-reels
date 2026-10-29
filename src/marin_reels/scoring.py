@@ -232,9 +232,17 @@ def overall_score(
     if total <= 0:
         return tele
     s = (wt * tele + wv * fin(result.visual_interest) + wr * fin(result.rider_reaction)) / total
-    for flag in result.flags:
-        s *= cfg.flag_penalties.get(flag, 1.0)
-    return min(max(s, 0.0), 1.0)
+    return min(max(apply_flag_penalties(s, result.flags, cfg), 0.0), 1.0)
+
+
+def apply_flag_penalties(
+    score: float, flags: Iterable[str], config: ScoringConfig | None = None
+) -> float:
+    """Multiply ``score`` by the penalty of each flag (unknown flags are ignored)."""
+    cfg = config or ScoringConfig()
+    for flag in flags:
+        score *= cfg.flag_penalties.get(flag, 1.0)
+    return score
 
 
 def camera_path_from_suggestions(

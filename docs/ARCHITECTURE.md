@@ -69,7 +69,8 @@ Clip `render_path` / `thumbnail_path` are relative to `paths.out` (review media 
                                                            // also added when wind_ratio > PipelineConfig.wind_warn_ratio (0.7)
   "audio": {"wind_ratio": 0.42},
   "source": {"video": "export.mp4", "start_s": 12.0, "end_s": 40.0},   // video-relative
-  "sync": {"offset_s": 0.5, "confidence": 0.9}
+  "sync": {"offset_s": 0.5, "confidence": 0.9},
+  "moment": {"kind": "fast_descent", "tags": {...}, "spot": null, "score": 0.7}  // snapshot; survives ingest --force
 }
 ```
 

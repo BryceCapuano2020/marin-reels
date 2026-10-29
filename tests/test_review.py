@@ -251,3 +251,12 @@ def test_media_served_and_traversal_rejected(client: TestClient) -> None:
 def test_media_symlink_escape_rejected(client: TestClient, media: Path, tmp_path: Path) -> None:
     (media / "link.mp4").symlink_to(tmp_path / "secret.mp4")
     assert client.get("/media/link.mp4").status_code == 404
+
+
+def test_fmt_feature_renders_nested_values() -> None:
+    from marin_reels.review.app import _fmt_feature
+
+    assert _fmt_feature({"road_share": 0.627, "moves": 4}) == "road share: 0.63, moves: 4"
+    assert _fmt_feature(["speed", "mini_map"]) == "speed, mini_map"
+    assert _fmt_feature([]) == "none"
+    assert _fmt_feature(None) == "none"

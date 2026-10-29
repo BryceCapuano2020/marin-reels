@@ -220,7 +220,9 @@ def run_daily(
             " as a Trial Reel" if is_trial else "",
             clip.caption,
         )
-        return JobResult("dry_run", "dry run: nothing sent", clip.id, slot=slot, is_trial=is_trial)
+        trial_note = " as a Trial Reel" if is_trial else ""
+        reason = f"dry run: would post clip {clip.id} in the {slot} slot{trial_note}; nothing sent"
+        return JobResult("dry_run", reason, clip.id, slot=slot, is_trial=is_trial)
 
     return _publish(store, client, clip, now, config, slot, is_trial, trial)
 

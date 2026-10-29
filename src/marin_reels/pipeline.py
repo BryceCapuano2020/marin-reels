@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import shutil
 import subprocess
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -155,6 +158,18 @@ class RideResult:
     notes: list[str] = field(default_factory=list)  # fallbacks, windy drops, render failures
     windy_dropped: int = 0
     caption_fallbacks: list[str] = field(default_factory=list)
+    timings: dict[str, float] = field(default_factory=dict)  # stage -> wall seconds (summed)
+
+    @contextmanager
+    def stage(self, name: str) -> Iterator[None]:
+        """Time a block: add to ``timings[name]`` and log it at INFO."""
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            dt = time.perf_counter() - t0
+            self.timings[name] = self.timings.get(name, 0.0) + dt
+            log.info("[%s] %s: %.1fs", self.ride_id, name, dt)
 
     @property
     def ok(self) -> bool:
@@ -532,13 +547,14 @@ def process_ride(
             "skipped",
             f"{ride_id}: already has {len(existing)} clip(s); use --force to rebuild",
         )
-    try:
-        ride = load_fit(fit_path)
-    except Exception as exc:  # fitdecode errors, OSError
-        raise PipelineError(f"cannot read {fit_path}: {exc}") from exc
-
-    moments = find_moments(ride, config.moments)
-    result = RideResult(ride_id, STATUS_PROCESSED, moments=len(moments))
+    result = RideResult(ride_id, STATUS_PROCESSED)
+    with result.stage("telemetry"):
+        try:
+            ride = load_fit(fit_path)
+        except Exception as exc:  # fitdecode errors, OSError
+            raise PipelineError(f"cannot read {fit_path}: {exc}") from exc
+        moments = find_moments(ride, config.moments)
+    result.moments = len(moments)
     summary = _clean(asdict(summarize(ride)))
     summary["ingest"] = {"signature": folder_signature(ride_dir)}
     start_utc = ride.metadata.start_time
@@ -581,7 +597,8 @@ def process_ride(
         return result
 
     # --- sync
-    syncs, sources = build_sources(videos, ride, config, manual_offset_s, result.notes)
+    with result.stage("sync"):
+        syncs, sources = build_sources(videos, ride, config, manual_offset_s, result.notes)
     result.sync = syncs
     best_sync = max(syncs, key=lambda s: s.confidence)
     if not dry_run:
@@ -674,14 +691,20 @@ def _score_candidates(
         sr: ScoreResult | None = None
         if scorer is not None:
             try:
-                front, rider, dur = make_previews_clamped(
-                    c.source.path, c.start_s, c.end_s, work / "previews"
-                )
-                sr = scorer.score(
-                    ScoringInput(
-                        c.moment.kind, dict(c.moment.tags), c.moment.spot, front, rider, dur
+                if getattr(scorer, "needs_previews", True):
+                    with result.stage("previews"):
+                        front, rider, dur = make_previews_clamped(
+                            c.source.path, c.start_s, c.end_s, work / "previews"
+                        )
+                else:  # e.g. FakeScorer: never reads the files, so don't cut them
+                    front = rider = Path(os.devnull)
+                    dur = c.end_s - c.start_s
+                with result.stage("score"):
+                    sr = scorer.score(
+                        ScoringInput(
+                            c.moment.kind, dict(c.moment.tags), c.moment.spot, front, rider, dur
+                        )
                     )
-                )
             except (ScoringError, GeminiError) as exc:
                 result.notes.append(f"scoring failed for moment {c.index} ({c.moment.kind}): {exc}")
             if sr is not None and sr.fallback:
@@ -734,7 +757,8 @@ def _render_candidates(
         clip_dir = config.out_dir / ride_id
         out_mp4, out_jpg = clip_dir / f"{stem}.mp4", clip_dir / f"{stem}.jpg"
         try:
-            ratio = measure_wind_noise(c.source.path, win_s, win_e, config.audio)
+            with result.stage("wind"):
+                ratio = measure_wind_noise(c.source.path, win_s, win_e, config.audio)
         except AudioError as exc:
             result.notes.append(f"wind analysis failed for moment {c.index}: {exc}")
             ratio = 0.0
@@ -745,34 +769,37 @@ def _render_candidates(
 
         clip_start, clip_end = c.source.fit_utc(win_s), c.source.fit_utc(win_e)
         try:
-            overlays = _overlay_names(ride, clip_start, clip_end, rcfg.fps, config.overlay)
-            track = render_overlay_track(
-                ride,
-                clip_start,
-                clip_end,
-                work / f"overlay_{stem}.mov",
-                rcfg.fps,
-                (rcfg.width, rcfg.height),
-                config.overlay,
-            )
-            render_clip(
-                ClipSpec(
-                    source=c.source.path,
-                    source_start_s=win_s,
-                    source_end_s=win_e,
-                    output=out_mp4,
-                    camera_path=path,
-                    overlay_track=track,
-                    audio_profile=AudioProfile("wind_reduced", True, m.kind == "fast_descent"),
-                    config=rcfg,
-                    audio_config=config.audio,
+            with result.stage("overlay"):
+                overlays = _overlay_names(ride, clip_start, clip_end, rcfg.fps, config.overlay)
+                track = render_overlay_track(
+                    ride,
+                    clip_start,
+                    clip_end,
+                    work / f"overlay_{stem}.mov",
+                    rcfg.fps,
+                    (rcfg.width, rcfg.height),
+                    config.overlay,
                 )
-            )
+            with result.stage("render"):
+                render_clip(
+                    ClipSpec(
+                        source=c.source.path,
+                        source_start_s=win_s,
+                        source_end_s=win_e,
+                        output=out_mp4,
+                        camera_path=path,
+                        overlay_track=track,
+                        audio_profile=AudioProfile("wind_reduced", True, m.kind == "fast_descent"),
+                        config=rcfg,
+                        audio_config=config.audio,
+                    )
+                )
             peak_t = dur / 2
             if m.peak_elapsed_s is not None:
                 peak_utc = m.start + timedelta(seconds=m.peak_elapsed_s - m.start_elapsed_s)
                 peak_t = min(max(c.source.video_t(peak_utc) - win_s, 0.0), max(dur - 0.1, 0.0))
-            make_thumbnail(out_mp4, peak_t, out_jpg, config.thumbnail_quality)
+            with result.stage("thumbnail"):
+                make_thumbnail(out_mp4, peak_t, out_jpg, config.thumbnail_quality)
         except Exception as exc:  # one bad window must not sink the ride
             result.notes.append(f"render failed for moment {c.index} ({m.kind}): {exc}")
             log.warning("render failed for moment %d: %s", c.index, exc)

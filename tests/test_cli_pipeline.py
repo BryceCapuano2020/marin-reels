@@ -2,6 +2,7 @@
 
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from test_pipeline import make_ride, still_video, video  # noqa: F401
@@ -181,3 +182,40 @@ def test_schedule_show_includes_weekly(home: Path, capsys: pytest.CaptureFixture
     assert main(["schedule", "show"]) == 0
     out = capsys.readouterr().out
     assert "<string>weekly</string>" in out and "com.marinreels.weekly" in out
+
+
+def test_resolve_encoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MARIN_REELS_ENCODER", raising=False)
+    assert cli_mod.resolve_encoder() == "libx264"
+    assert cli_mod.resolve_encoder(env={"MARIN_REELS_ENCODER": "h264_videotoolbox"}) == (
+        "h264_videotoolbox"
+    )
+    with pytest.raises(cli_mod.CliError, match="MARIN_REELS_ENCODER"):
+        cli_mod.resolve_encoder(env={"MARIN_REELS_ENCODER": "nope"})
+    monkeypatch.setattr("marin_reels.cli.sys.platform", "darwin")
+    assert cli_mod.resolve_encoder(fast=True) == "h264_videotoolbox"
+    monkeypatch.setattr("marin_reels.cli.sys.platform", "linux")
+    assert cli_mod.resolve_encoder(fast=True) == "libx264"  # falls back (warns on stderr)
+
+
+def test_ingest_fast_and_env_select_encoder(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[str] = []
+
+    def fake_process(*args: Any, **_kw: Any) -> pipeline_mod.RideResult:
+        seen.append(args[2].render.video_encoder)
+        res = pipeline_mod.RideResult("r1", "processed", "done")
+        res.timings["render"] = 1.5
+        return res
+
+    monkeypatch.setattr(cli_mod, "process_ride", fake_process)
+    monkeypatch.setattr("marin_reels.cli.sys.platform", "darwin")
+    d = _folder(home, "r1")
+    monkeypatch.delenv("MARIN_REELS_ENCODER", raising=False)
+    assert main(["ingest", str(d), "--fake-ai"]) == 0
+    assert main(["ingest", str(d), "--fake-ai", "--fast", "--timings"]) == 0
+    assert "render" in capsys.readouterr().out
+    monkeypatch.setenv("MARIN_REELS_ENCODER", "h264_videotoolbox")
+    assert main(["ingest", str(d), "--fake-ai"]) == 0
+    assert seen == ["libx264", "h264_videotoolbox", "h264_videotoolbox"]

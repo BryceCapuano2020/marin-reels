@@ -168,6 +168,9 @@ class ScoreResult:
 
 
 class Scorer(Protocol):
+    """Scores a window. Set ``needs_previews = False`` if ``score`` never reads the preview files
+    (the pipeline then skips cutting them; absent means True)."""
+
     def score(self, window: ScoringInput) -> ScoreResult: ...
 
 
@@ -548,6 +551,8 @@ class GeminiScorer:
     degrades to a ``fallback`` result; request failures raise :class:`ScoringError`.
     """
 
+    needs_previews = True
+
     def __init__(
         self,
         gemini: GeminiConfig | None = None,
@@ -677,6 +682,8 @@ class GeminiScorer:
 
 class FakeScorer:
     """Deterministic scorer for tests and dry runs: same inputs, same result. Never reads files."""
+
+    needs_previews = False
 
     def __init__(self) -> None:
         self.calls: list[ScoringInput] = []

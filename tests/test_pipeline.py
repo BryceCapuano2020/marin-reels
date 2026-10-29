@@ -2,6 +2,7 @@ import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,7 +20,7 @@ from marin_reels.pipeline import (
     trim_path,
 )
 from marin_reels.render import CameraKeyframe, ClipSpec, RenderConfig, probe, render_clip
-from marin_reels.scoring import FakeScorer
+from marin_reels.scoring import FakeScorer, make_previews_clamped
 from marin_reels.store import Store, open_store
 from marin_reels.sync import ffmpeg_available
 
@@ -496,3 +497,63 @@ def test_watcher_redoes_stale_new_ride(tmp_path: Path, store: Store) -> None:
     stale = make_watcher(tmp_path, store, now, stale_new_s=0.0)
     done = settle(stale, now)
     assert [r.status for r in done] == ["no_footage"]
+
+
+# ---- performance guards ----
+
+
+def test_previews_skipped_when_scorer_does_not_need_them(
+    tmp_path: Path, store: Store, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("previews must not be cut for FakeScorer")
+
+    monkeypatch.setattr(pipeline, "make_previews_clamped", boom)
+    assert FakeScorer().needs_previews is False
+    res = run(make_folder(tmp_path, "ride-p", video), store, cfg(tmp_path, clips_per_ride=1))
+    assert len(res.clips) == 1 and not res.notes
+    assert "previews" not in res.timings and "score" in res.timings
+
+
+def test_previews_still_made_for_scorers_that_read_them(
+    tmp_path: Path, store: Store, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FileScorer(FakeScorer):
+        needs_previews = True
+
+    made: list[Path] = []
+    real = make_previews_clamped
+
+    def spy(v: Path, *a: Any, **k: Any) -> Any:
+        made.append(v)
+        return real(v, *a, **k)
+
+    monkeypatch.setattr("marin_reels.pipeline.make_previews_clamped", spy)
+    res = run(
+        make_folder(tmp_path, "ride-q", video),
+        store,
+        cfg(tmp_path, clips_per_ride=1, candidates_to_score=2),
+        scorer=FileScorer(),
+    )
+    assert len(made) == 2 and "previews" in res.timings
+
+
+def test_manual_offset_skips_motion_signal(
+    tmp_path: Path, store: Store, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marin_reels import sync
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("motion signal must not be computed with a manual offset")
+
+    monkeypatch.setattr(sync, "video_motion_signal", boom)
+    folder = make_folder(tmp_path, "ride-m", video)
+    res = run(folder, store, cfg(tmp_path), dry_run=True, manual_offset_s=0.0)
+    assert res.sync[0].method == "manual" and res.sync[0].confidence == 1.0
+    assert "sync" in res.timings
+
+
+def test_timings_recorded_per_stage(tmp_path: Path, store: Store, video: Path) -> None:
+    res = run(make_folder(tmp_path, "ride-t", video), store, cfg(tmp_path, clips_per_ride=1))
+    assert {"telemetry", "sync", "wind", "overlay", "render", "thumbnail"} <= set(res.timings)
+    assert all(v >= 0 for v in res.timings.values())

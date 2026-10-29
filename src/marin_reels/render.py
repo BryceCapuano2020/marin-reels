@@ -16,6 +16,7 @@ import json
 import math
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -104,6 +105,8 @@ def validate_spec(spec: ClipSpec) -> None:
     if ts != sorted(ts):
         raise RenderError("camera keyframes must be sorted by t_s")
     for k in spec.camera_path:
+        if not -90.0 <= k.pitch_deg <= 90.0:
+            raise RenderError(f"pitch_deg must be in [-90, 90], got {k.pitch_deg}")
         if not 0 < k.fov_deg < 180:
             raise RenderError(f"fov_deg must be in (0, 180), got {k.fov_deg}")
 
@@ -114,17 +117,22 @@ def vertical_fov(h_fov_deg: float, width: int, height: int) -> float:
     return math.degrees(2 * math.atan(t))
 
 
+def wrap_yaw(yaw_deg: float) -> float:
+    """Wrap to [-180, 180): ffmpeg's v360 rejects (static) or ignores (sendcmd) other values."""
+    return (yaw_deg + 180.0) % 360.0 - 180.0
+
+
 def _lerp_angle(a: float, b: float, f: float) -> float:
     d = (b - a + 180.0) % 360.0 - 180.0  # shortest arc
-    return a + d * f
+    return wrap_yaw(a + d * f)
 
 
 def interpolate_camera(path: tuple[CameraKeyframe, ...], t_s: float) -> CameraKeyframe:
     """Camera at `t_s`: linear between keyframes, held outside the range."""
     if t_s <= path[0].t_s:
-        return replace(path[0], t_s=t_s)
+        return replace(path[0], t_s=t_s, yaw_deg=wrap_yaw(path[0].yaw_deg))
     if t_s >= path[-1].t_s:
-        return replace(path[-1], t_s=t_s)
+        return replace(path[-1], t_s=t_s, yaw_deg=wrap_yaw(path[-1].yaw_deg))
     for a, b in zip(path, path[1:], strict=False):
         if a.t_s <= t_s <= b.t_s:
             f = 0.0 if b.t_s == a.t_s else (t_s - a.t_s) / (b.t_s - a.t_s)
@@ -141,40 +149,65 @@ def _v360(spec: ClipSpec, k: CameraKeyframe) -> str:
     c = spec.config
     return (
         f"v360=input=equirect:output=flat:w={c.width}:h={c.height}:interp={c.v360_interp}"
-        f":yaw={k.yaw_deg:.3f}:pitch={k.pitch_deg:.3f}"
+        f":yaw={wrap_yaw(k.yaw_deg):.3f}:pitch={k.pitch_deg:.3f}"
         f":h_fov={k.fov_deg:.3f}:v_fov={vertical_fov(k.fov_deg, c.width, c.height):.3f}"
     )
 
 
 def sendcmd_script(spec: ClipSpec) -> str:
-    """`sendcmd` commands that animate v360 along the camera path ('' for one keyframe)."""
+    """`sendcmd` commands that animate v360 along the camera path ('' for one keyframe).
+
+    Quirk (verified on ffmpeg 6.1): at runtime v360 treats `yaw`/`pitch` commands as
+    rotations ADDED to its current orientation (the static options set the starting one),
+    while `h_fov`/`v_fov` are absolute. So yaw/pitch are emitted as small deltas from the
+    previously emitted orientation (tracking the rounded values, so no drift) and the fovs
+    as absolutes. Yaw deltas take the shortest arc, so crossing +-180 is seamless.
+    Yaw and pitch are exact when varied separately; varying both at once composes
+    rotations step by step and can drift slightly for large combined moves.
+    """
     if len(spec.camera_path) < 2:
         return ""
     c = spec.config
     step = max(1, c.camera_update_frames) / c.fps
     n = math.ceil(spec.duration_s / step) + 1
+    cur_yaw = wrap_yaw(spec.camera_path[0].yaw_deg)
+    cur_pitch = spec.camera_path[0].pitch_deg
     intervals = []
     for i in range(n):
         t = i * step
         k = interpolate_camera(spec.camera_path, t)
+        d_yaw = round(wrap_yaw(k.yaw_deg - cur_yaw), 3)
+        d_pitch = round(k.pitch_deg - cur_pitch, 3)
+        cur_yaw += d_yaw
+        cur_pitch += d_pitch
         vf = vertical_fov(k.fov_deg, c.width, c.height)
         intervals.append(
-            f"{t:.3f} v360 yaw {k.yaw_deg:.3f}, v360 pitch {k.pitch_deg:.3f}, "
+            f"{t:.3f} v360 yaw {d_yaw:.3f}, v360 pitch {d_pitch:.3f}, "
             f"v360 h_fov {k.fov_deg:.3f}, v360 v_fov {vf:.3f}"
         )
-    return ";".join(intervals)
+    return ";\n".join(intervals)
 
 
 def build_ffmpeg_command(
-    spec: ClipSpec, loudness: LoudnessMeasurement | None = None, ffmpeg: str = "ffmpeg"
+    spec: ClipSpec,
+    loudness: LoudnessMeasurement | None = None,
+    ffmpeg: str = "ffmpeg",
+    sendcmd_path: Path | None = None,
 ) -> list[str]:
-    """Pure: the full ffmpeg argv for `spec`. `loudness` enables two-pass loudnorm."""
+    """Pure: the full ffmpeg argv for `spec`. `loudness` enables two-pass loudnorm.
+
+    For multi-keyframe paths the camera script (`sendcmd_script(spec)`) is read from
+    `sendcmd_path` (`render_clip` writes it to a temp file, avoiding argv size limits);
+    if no path is given it is inlined, which is fine for short clips and unit tests.
+    """
     validate_spec(spec)
     c = spec.config
     first = spec.camera_path[0]
     script = sendcmd_script(spec)
 
-    cam = [f"sendcmd=c='{script}'"] if script else []
+    cam: list[str] = []
+    if script:
+        cam.append(f"sendcmd=f='{sendcmd_path}'" if sendcmd_path else f"sendcmd=c='{script}'")
     cam.append(_v360(spec, first))
     cam += [f"fps={c.fps}", "setsar=1", "format=yuv420p"]
     graph = f"[0:v]{','.join(cam)}[cam]"
@@ -182,7 +215,7 @@ def build_ffmpeg_command(
     if spec.overlay_track is not None:
         graph += (
             f";[1:v]fps={c.fps},scale={c.width}:{c.height},format=yuva420p[ov]"
-            ";[cam][ov]overlay=format=auto:shortest=1,format=yuv420p[v]"
+            ";[cam][ov]overlay=format=auto:eof_action=pass:shortest=0,format=yuv420p[v]"
         )
         vout = "[v]"
 
@@ -204,6 +237,11 @@ def build_ffmpeg_command(
         cmd += ["-c:a", "aac", "-b:a", c.audio_bitrate, "-ar", str(spec.audio_config.sample_rate)]
     cmd += [str(spec.output)]
     return cmd
+
+
+# ffmpeg exits 0 when a sendcmd command is rejected (e.g. value out of range), leaving the
+# camera frozen; catch that from the warnings instead.
+_SILENT_FAILURE_MARKERS = ("out of range", "command reply", "error applying option", "sendcmd")
 
 
 def _tail(text: str, n: int = 1500) -> str:
@@ -234,14 +272,24 @@ def render_clip(spec: ClipSpec) -> Path:
         if math.isinf(loudness.input_i):  # digital silence: loudnorm can't measure
             loudness = None
 
-    cmd = build_ffmpeg_command(spec, loudness)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    with tempfile.TemporaryDirectory(prefix="marin-reels-") as tmp:
+        script = sendcmd_script(spec)
+        script_path: Path | None = None
+        if script:
+            script_path = Path(tmp) / "camera.cmd"
+            script_path.write_text(script)
+        cmd = build_ffmpeg_command(spec, loudness, sendcmd_path=script_path)
+        cmd[1:1] = ["-v", "warning"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RenderError(f"ffmpeg failed ({proc.returncode}): ...{_tail(proc.stderr)}")
+    low = proc.stderr.lower()
+    if any(m in low for m in _SILENT_FAILURE_MARKERS):
+        raise RenderError(f"ffmpeg reported filter errors: ...{_tail(proc.stderr)}")
     return spec.output
 
 
-def _parse_fps(rate: str) -> float:
+def parse_fps(rate: str) -> float:
     num, _, den = rate.partition("/")
     try:
         d = float(den) if den else 1.0
@@ -267,7 +315,11 @@ def probe(path: Path) -> VideoInfo:
     if video is None:
         raise RenderError(f"no video stream in {path}")
     fmt = data.get("format", {})
-    duration = float(fmt.get("duration") or video.get("duration") or 0.0)
+    raw_duration = fmt.get("duration") or video.get("duration")
+    try:
+        duration = float(raw_duration)
+    except (TypeError, ValueError):
+        raise RenderError(f"no usable duration in {path} (got {raw_duration!r})") from None
     tags = {**video.get("tags", {}), **fmt.get("tags", {})}
     created: datetime | None = None
     raw = tags.get("creation_time")
@@ -280,7 +332,7 @@ def probe(path: Path) -> VideoInfo:
         duration_s=duration,
         width=int(video["width"]),
         height=int(video["height"]),
-        fps=_parse_fps(video.get("avg_frame_rate") or video.get("r_frame_rate") or "0/1"),
+        fps=parse_fps(video.get("avg_frame_rate") or video.get("r_frame_rate") or "0/1"),
         creation_time=created,
         has_audio=any(s.get("codec_type") == "audio" for s in streams),
         video_codec=video.get("codec_name"),

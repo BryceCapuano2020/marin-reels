@@ -23,10 +23,12 @@ from marin_reels.render import (
     RenderError,
     build_ffmpeg_command,
     interpolate_camera,
+    parse_fps,
     probe,
     render_clip,
     sendcmd_script,
     vertical_fov,
+    wrap_yaw,
 )
 
 needs_ffmpeg = pytest.mark.skipif(
@@ -104,6 +106,7 @@ def test_command_no_audio(tmp_path: Path) -> None:
 def test_command_overlay(tmp_path: Path) -> None:
     cmd = build_ffmpeg_command(_spec(tmp_path, overlay_track=tmp_path / "ov.mov"))
     assert cmd.count("-i") == 2
+    assert "eof_action=pass" in _graph(cmd) and "shortest=1" not in _graph(cmd)
     assert "overlay=" in _graph(cmd) and "yuva420p" in _graph(cmd)
     assert cmd[cmd.index("-map") + 1] == "[v]"
 
@@ -127,7 +130,39 @@ def test_interpolation_and_yaw_wrap() -> None:
     assert (mid.yaw_deg, mid.pitch_deg, mid.fov_deg) == (45, -5, 90)
     assert interpolate_camera(path, 9).yaw_deg == 90
     wrap = (CameraKeyframe(0, 350, 0, 90), CameraKeyframe(1, 10, 0, 90))
-    assert interpolate_camera(wrap, 0.5).yaw_deg == pytest.approx(360)
+    assert interpolate_camera(wrap, 0.5).yaw_deg == pytest.approx(0, abs=1e-6)
+    assert interpolate_camera(wrap, 0.75).yaw_deg == pytest.approx(5)
+    assert interpolate_camera(wrap, 0.25).yaw_deg == pytest.approx(-5)
+
+
+def _yaw_deltas(script: str) -> list[float]:
+    return [float(line.split("v360 yaw ")[1].split(",")[0]) for line in script.split(";\n")]
+
+
+def test_wrap_yaw_and_pitch_validation(tmp_path: Path) -> None:
+    assert wrap_yaw(200) == -160 and wrap_yaw(-190) == 170 and wrap_yaw(180) == -180
+    cmd = build_ffmpeg_command(_spec(tmp_path, camera_path=(CameraKeyframe(0, 200, 0, 90),)))
+    assert "yaw=-160.000" in _graph(cmd)
+    path = (CameraKeyframe(0, 350, 0, 90), CameraKeyframe(2, 10, 0, 90))
+    deltas = _yaw_deltas(sendcmd_script(_spec(tmp_path, camera_path=path)))
+    assert all(-180 <= d <= 180 for d in deltas)
+    assert sum(deltas) == pytest.approx(20, abs=0.01)  # shortest arc 350 -> 10
+    with pytest.raises(RenderError, match="pitch"):
+        build_ffmpeg_command(_spec(tmp_path, camera_path=(CameraKeyframe(0, 0, 95, 90),)))
+
+
+def test_sendcmd_from_file(tmp_path: Path) -> None:
+    path = (CameraKeyframe(0, 0, 0, 90), CameraKeyframe(2, 60, 0, 90))
+    cmd = build_ffmpeg_command(_spec(tmp_path, camera_path=path), sendcmd_path=tmp_path / "c.cmd")
+    assert f"sendcmd=f='{tmp_path / 'c.cmd'}'" in _graph(cmd)
+    assert "v360 yaw" not in _graph(cmd)
+
+
+def test_parse_fps() -> None:
+    assert parse_fps("30000/1001") == pytest.approx(29.97, abs=0.01)
+    assert parse_fps("0/0") == 0.0
+    assert parse_fps("25") == 25.0
+    assert parse_fps("x/y") == 0.0
 
 
 def test_sendcmd_multi_keyframe(tmp_path: Path) -> None:
@@ -135,7 +170,7 @@ def test_sendcmd_multi_keyframe(tmp_path: Path) -> None:
     spec = _spec(tmp_path, camera_path=path)
     script = sendcmd_script(spec)
     assert script.startswith("0.000 v360 yaw 0.000")
-    assert "v360 yaw 60.000" in script
+    assert sum(_yaw_deltas(script)) == pytest.approx(60, abs=0.01)  # v360 yaw is cumulative
     assert "sendcmd=c='" in _graph(build_ffmpeg_command(spec))
     assert sendcmd_script(_spec(tmp_path)) == ""
 
@@ -213,11 +248,58 @@ def test_render_end_to_end(source: Path, tmp_path: Path) -> None:
     assert "yuv420p" in shown and "aac" in shown and "48000" in shown
 
 
+def _gray_frame(p: Path, t: float) -> np.ndarray:
+    raw = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-ss", f"{t}", "-i", str(p), "-frames:v", "1",
+            "-vf", "scale=27:48", "-pix_fmt", "gray", "-f", "rawvideo", "-",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout  # fmt: skip
+    return np.frombuffer(raw, dtype=np.uint8).astype(float)
+
+
+def _fixed(tmp_path: Path, source: Path, yaw: float, name: str) -> Path:
+    spec = _spec(
+        tmp_path,
+        source=source,
+        config=SMALL,
+        has_audio=False,
+        output=tmp_path / name,
+        camera_path=(CameraKeyframe(0, yaw, -5, 90),),
+    )
+    return render_clip(spec)
+
+
+def _assert_pans(tmp_path: Path, source: Path, a: float, b: float) -> None:
+    """Path a -> b over 0.2 s then held: late frame must look like fixed b, not fixed a."""
+    path = (CameraKeyframe(0, a, -5, 90), CameraKeyframe(0.2, b, -5, 90))
+    moving = render_clip(
+        _spec(tmp_path, source=source, config=SMALL, has_audio=False, camera_path=path)
+    )
+    late = _gray_frame(moving, 1.5)
+    near = np.abs(late - _gray_frame(_fixed(tmp_path, source, b, "fb.mp4"), 1.5)).mean()
+    far = np.abs(late - _gray_frame(_fixed(tmp_path, source, a, "fa.mp4"), 1.5)).mean()
+    assert near < far / 4
+
+
 @needs_ffmpeg
-def test_render_multi_keyframe(source: Path, tmp_path: Path) -> None:
-    path = (CameraKeyframe(0, -30, -5, 90), CameraKeyframe(2, 30, -5, 110))
-    out = render_clip(_spec(tmp_path, source=source, config=SMALL, camera_path=path))
-    assert probe(out).duration_s == pytest.approx(2.0, abs=0.15)
+def test_render_multi_keyframe_pans(source: Path, tmp_path: Path) -> None:
+    _assert_pans(tmp_path, source, -40, 40)
+
+
+@needs_ffmpeg
+def test_render_yaw_wrap_crossing(source: Path, tmp_path: Path) -> None:
+    _assert_pans(tmp_path, source, 170, -170)
+
+
+@needs_ffmpeg
+def test_render_yaw_over_180(source: Path, tmp_path: Path) -> None:
+    out = _fixed(tmp_path, source, 200, "y200.mp4")
+    ref = _fixed(tmp_path, source, -160, "y160.mp4")
+    assert np.abs(_gray_frame(out, 1.0) - _gray_frame(ref, 1.0)).mean() < 3
+    _assert_pans(tmp_path, source, 350, 10)
 
 
 @needs_ffmpeg
@@ -266,3 +348,33 @@ def test_wind_noise_measure(tmp_path: Path) -> None:
 def test_render_missing_source(tmp_path: Path) -> None:
     with pytest.raises(RenderError, match="not found"):
         render_clip(_spec(tmp_path))
+
+
+@needs_ffmpeg
+def test_overlay_timing(source: Path, tmp_path: Path) -> None:
+    ov = tmp_path / "late.mov"
+    _lavfi(
+        ov,
+        "color=c=red@0:size=216x384:rate=30:duration=1,format=yuva420p[a];"
+        "color=c=red@1:size=216x384:rate=30:duration=1,format=yuva420p[b];"
+        "[a][b]concat=n=2:v=1:a=0",
+        extra=["-c:v", "qtrle"],
+    )
+    out = render_clip(
+        _spec(tmp_path, source=source, config=SMALL, has_audio=False, overlay_track=ov)
+    )
+
+    def redness(t: float) -> float:
+        raw = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-ss", f"{t}", "-i", str(out), "-frames:v", "1",
+                "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout  # fmt: skip
+        return float(raw[0]) - float(raw[1])
+
+    assert redness(0.5) < 60
+    assert redness(1.5) > 150
+    assert probe(out).duration_s == pytest.approx(2.0, abs=0.15)

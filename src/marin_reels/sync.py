@@ -55,12 +55,13 @@ class SyncConfig:
     metadata_is_end: bool = False  # creation_time is when the file was finished, not started
     span_slack_s: float = 600.0  # a start this far before the ride start is still plausible
     try_alternatives: bool = True  # if the start is implausible, also try other readings
-    metadata_confidence_in_span: float = 0.5
+    metadata_confidence_in_span: float = 0.3  # must stay below min_motion_confidence
     metadata_confidence_out_of_span: float = 0.1
-    # video motion signal
+    # video motion signal (decode a low-res proxy of long 5.7K exports if decoding is slow)
     sample_fps: float = 4.0  # frames per second decoded for the motion signal
     frame_width: int = 64
     frame_height: int = 32  # equirect is 2:1
+    noise_floor: float = 0.3  # p90 frame diff (gray levels) below this = no motion at all
     # fit signal
     moving_speed_mps: float = 0.8  # at or below this counts as stopped
     gap_tol_s: float = 1.0  # no record within this long = stopped (Wahoo skips stopped time)
@@ -69,8 +70,8 @@ class SyncConfig:
     grid_hz: float = 2.0
     smooth_s: float = 2.0  # box smoothing applied to both signals
     search_window_s: float = 600.0  # +/- around the coarse start
-    min_overlap_s: float = 30.0
-    min_overlap_frac: float = 0.8  # of the video; partial overlaps correlate spuriously high
+    min_overlap_s: float = 120.0  # absolute minimum overlap (capped at the video length)
+    min_overlap_frac: float = 0.5  # of the video; tiny overlaps correlate spuriously high
     peak_exclusion_s: float = 8.0  # peaks closer than this to the best are the same peak
     min_motion_confidence: float = 0.4  # below this the motion result is not trusted
     # anchor verification
@@ -84,7 +85,15 @@ class VideoSegment:
     """One video file; ``start_utc`` overrides the container metadata when given."""
 
     path: Path
-    start_utc: datetime | None = None
+    start_utc: datetime | None = None  # must be timezone-aware (ValueError otherwise)
+
+    def __post_init__(self) -> None:
+        if self.start_utc is not None and self.start_utc.tzinfo is None:
+            raise ValueError("VideoSegment.start_utc must be timezone-aware")
+
+
+class SyncError(RuntimeError):
+    """ffmpeg/ffprobe could not read the video."""
 
 
 @dataclass(frozen=True)
@@ -143,22 +152,25 @@ class VideoInfo:
 
 def probe_video(path: Path) -> VideoInfo:
     """Read ``creation_time`` and duration with ffprobe."""
-    out = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_entries",
-            "format=duration:format_tags=creation_time:stream_tags=creation_time",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    data = json.loads(out or "{}")
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_entries",
+                "format=duration:format_tags=creation_time:stream_tags=creation_time",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        data = json.loads(out or "{}")
+    except (subprocess.CalledProcessError, OSError, ValueError) as e:
+        raise SyncError(f"ffprobe could not read {path}: {e}") from e
     tags = [data.get("format", {}).get("tags", {})] + [
         s.get("tags", {}) for s in data.get("streams", [])
     ]
@@ -188,6 +200,7 @@ def candidate_starts(info: VideoInfo, config: SyncConfig) -> list[tuple[str, dat
     ct = info.creation_time
     wall = ct.replace(tzinfo=None)
     as_local = wall.replace(tzinfo=tz).astimezone(UTC)
+    as_local_fold = wall.replace(tzinfo=tz, fold=1).astimezone(UTC)  # ambiguous DST hour
     as_utc = ct.astimezone(UTC) if ct.tzinfo else as_local
     primary = as_local if (config.metadata_is_local or ct.tzinfo is None) else as_utc
     dur = timedelta(seconds=info.duration_s or 0.0)
@@ -195,7 +208,10 @@ def candidate_starts(info: VideoInfo, config: SyncConfig) -> list[tuple[str, dat
         primary -= dur
     cands = [("metadata", primary)]
     seen = {primary}
-    for name, base in (("as UTC", as_utc), ("as camera-local", as_local)):
+    bases = [("as UTC", as_utc), ("as camera-local", as_local)]
+    if as_local_fold != as_local:
+        bases.append(("as camera-local (other DST fold)", as_local_fold))
+    for name, base in bases:
         for end_name, sh in (("start", timedelta(0)), ("end time", -dur)):
             c = base + sh
             if c not in seen:
@@ -274,30 +290,41 @@ def video_motion_signal(path: Path, config: SyncConfig | None = None) -> MotionS
     """
     cfg = config or SyncConfig()
     w, h = cfg.frame_width, cfg.frame_height
-    proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            str(path),
-            "-an",
-            "-vf",
-            f"fps={cfg.sample_fps},scale={w}:{h}:flags=area,format=gray",
-            "-f",
-            "rawvideo",
-            "-",
-        ],
-        capture_output=True,
-        check=True,
-    )
-    raw_frames = np.frombuffer(proc.stdout, dtype=np.uint8)
-    n = len(raw_frames) // (w * h)
-    if n < 2:
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-an",
+        "-vf",
+        f"fps={cfg.sample_fps},scale={w}:{h}:flags=area,format=gray",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    diffs: list[float] = []  # diffs[i] sits between frames i and i+1
+    try:
+        with subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=w * h * 64
+        ) as proc:
+            assert proc.stdout is not None
+            prev: npt.NDArray[np.int16] | None = None
+            while len(buf := proc.stdout.read(w * h)) == w * h:
+                cur = np.frombuffer(buf, dtype=np.uint8).astype(np.int16)
+                if prev is not None:
+                    diffs.append(float(np.abs(cur - prev).mean()))
+                prev = cur
+            proc.stdout.read()  # drain
+            if proc.wait() != 0:
+                raise SyncError(f"ffmpeg failed decoding {path}")
+    except OSError as e:
+        raise SyncError(f"could not run ffmpeg on {path}: {e}") from e
+    if not diffs:
         return MotionSignal(np.zeros(0), cfg.grid_hz)
-    frames = raw_frames[: n * w * h].reshape(n, w * h).astype(np.float32)
-    diff = np.abs(np.diff(frames, axis=0)).mean(axis=1)
-    # diff[i] sits between frames i and i+1: time (i + 0.5) / fps
+    diff = np.asarray(diffs, dtype=np.float64)
+    n = len(diff) + 1
+    # diff[i] sits at time (i + 0.5) / fps; grid bin j is centred on (j + 0.5) / grid_hz
     t = (np.arange(n - 1) + 0.5) / cfg.sample_fps
     nbins = int(math.ceil(n / cfg.sample_fps * cfg.grid_hz))
     bins = np.minimum((t * cfg.grid_hz).astype(int), nbins - 1)
@@ -305,10 +332,14 @@ def video_motion_signal(path: Path, config: SyncConfig | None = None) -> MotionS
     counts = np.bincount(bins, minlength=nbins)
     binned = np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
     s = pd.Series(binned).interpolate(limit_direction="both").to_numpy(dtype=np.float64)
-    scale = float(np.percentile(s, 90))
-    if scale < 0.05:  # effectively no motion anywhere (compression noise only)
+    hi = float(np.percentile(s, 90))
+    if hi < cfg.noise_floor:  # effectively no motion anywhere (compression noise only)
         return MotionSignal(np.zeros_like(s), cfg.grid_hz)
-    return MotionSignal(np.clip(s / scale, 0.0, 1.0), cfg.grid_hz)
+    # Stills sit at a noise floor above zero (sensor/encoder noise): subtract it when a
+    # clear still population exists (10th percentile well under the moving level).
+    lo = float(np.percentile(s, 10))
+    floor = lo if lo < 0.5 * hi else 0.0
+    return MotionSignal(np.clip((s - floor) / (hi - floor), 0.0, 1.0), cfg.grid_hz)
 
 
 # --------------------------------------------------------------------------- correlation
@@ -383,7 +414,8 @@ def _video_edge(
         cross = np.flatnonzero((s[:-1] < lvl) & (s[1:] >= lvl))
     if len(cross) == 0:
         return None
-    times = np.array([(lo + c + (s[c] - lvl) / (s[c] - s[c + 1])) / grid_hz for c in cross])
+    # sample m is centred on (m + 0.5) / grid_hz
+    times = np.array([(lo + c + 0.5 + (s[c] - lvl) / (s[c] - s[c + 1])) / grid_hz for c in cross])
     return float(times[np.argmin(np.abs(times - t_pred))])
 
 
@@ -402,7 +434,8 @@ def check_anchors(
     anchors: list[SyncAnchor] = []
     margin = config.event_search_s
     for ev in fit_events(moving, config):
-        t_pred = t_of_ride0 + ev.idx / config.grid_hz
+        # the edge sits between the last old-state sample and the first new one
+        t_pred = t_of_ride0 + (ev.idx - 0.5) / config.grid_hz
         if t_pred < margin or t_pred > motion.duration_s - margin:
             continue
         edge = _video_edge(sig, motion.grid_hz, ev.kind, t_pred, config)
@@ -444,6 +477,41 @@ def _metadata_result(
     return SyncResult(0.0, conf, "metadata", notes=notes, video_start_utc=start)
 
 
+@dataclass(frozen=True)
+class _Fit:
+    conf: float
+    name: str
+    seed: datetime
+    l0: int
+    peak: _Peak
+    at_edge: bool
+
+
+def _search(
+    vid_sig: FloatArray,
+    fit_sig: FloatArray,
+    r0: datetime,
+    seeds: list[tuple[str, datetime]],
+    half: int,
+    cfg: SyncConfig,
+) -> _Fit | None:
+    """Best correlation over +/- ``half`` grid steps around each seed."""
+    min_n = int(max(cfg.min_overlap_s * cfg.grid_hz, cfg.min_overlap_frac * len(vid_sig)))
+    min_n = min(min_n, len(vid_sig), len(fit_sig))
+    lags = np.arange(-half, half + 1, dtype=np.int64)
+    excl = int(round(cfg.peak_exclusion_s * cfg.grid_hz))
+    best: _Fit | None = None
+    for name, seed in seeds:
+        l0 = int(round((seed - r0).total_seconds() * cfg.grid_hz))
+        peak = _find_peak(_correlate(vid_sig, fit_sig, l0, lags, min_n), lags, excl)
+        if peak is None:
+            continue
+        cand = _Fit(_confidence(peak), name, seed, l0, peak, abs(peak.lag) >= half - 1)
+        if best is None or cand.conf > best.conf:
+            best = cand
+    return best
+
+
 def estimate_offset(
     video: Path | VideoSegment,
     ride: FitRide,
@@ -454,34 +522,44 @@ def estimate_offset(
 ) -> SyncResult:
     """Offset such that ``fit_utc = video_start_utc + video_t + offset_s`` (see module doc).
 
-    ``manual_offset_s`` short-circuits everything (method "manual", confidence 1). Otherwise
-    the metadata start seeds a motion/fit cross-correlation; if that is not confident enough,
-    the metadata-only result (offset 0, low confidence) is returned with notes. ``motion`` can
-    carry a precomputed signal (e.g. to reuse it for :func:`verify_offset`).
+    ``manual_offset_s`` short-circuits everything (method "manual", confidence 1; the video is
+    not probed, so ``video_start_utc`` is only set from a segment ``start_utc``). Otherwise the
+    metadata start seeds a motion/fit cross-correlation within +/- ``search_window_s``; if that
+    is not confident (or its peak hits the window edge) the other metadata readings and then
+    the whole ride span are tried, and only then is the metadata-only result (offset 0, low
+    confidence) returned with notes. Unreadable video never raises: it yields that same
+    low-confidence result with a note. ``motion`` can carry a precomputed signal.
     """
     cfg = config or SyncConfig()
     seg = video if isinstance(video, VideoSegment) else VideoSegment(Path(video))
     notes: list[str] = []
+    if manual_offset_s is not None:
+        notes.append("manual override")
+        return SyncResult(manual_offset_s, 1.0, "manual", [], notes, seg.start_utc, seg.path)
+
     have_ffmpeg = ffmpeg_available()
     info = VideoInfo(None, None)
     if have_ffmpeg and seg.path.exists():
-        info = probe_video(seg.path)
+        try:
+            info = probe_video(seg.path)
+        except SyncError as e:
+            notes.append(str(e))
     cands = candidate_starts(info, cfg)
     if seg.start_utc is not None:
         cands = [("segment start", seg.start_utc)]
         notes.append("using segment start_utc instead of container metadata")
     start = cands[0][1] if cands else None
 
-    if manual_offset_s is not None:
-        notes.append("manual override")
-        return SyncResult(manual_offset_s, 1.0, "manual", [], notes, start, seg.path)
-
     base = replace(_metadata_result(start, ride, cfg, info.duration_s, notes), path=seg.path)
     if motion is None:
         if not have_ffmpeg or not seg.path.exists():
             notes.append("cannot read video (no ffmpeg or missing file); motion alignment skipped")
             return base
-        motion = video_motion_signal(seg.path, cfg)
+        try:
+            motion = video_motion_signal(seg.path, cfg)
+        except SyncError as e:
+            notes.append(str(e))
+            return base
     if len(motion.values) == 0 or not np.any(motion.values > cfg.still_level):
         notes.append("video shows no usable motion; motion alignment skipped")
         return base
@@ -489,47 +567,51 @@ def estimate_offset(
     fit_sig = _smooth(fit_moving_signal(ride, cfg), cfg)
     vid_sig = _smooth(motion.values, cfg)
     r0, r1 = _ride_span(ride)
+    ride_s = (r1 - r0).total_seconds()
     base_start = start if start is not None else r0  # what offset_s is relative to
-    min_n = int(max(cfg.min_overlap_s * cfg.grid_hz, cfg.min_overlap_frac * len(vid_sig)))
 
-    # Search seeds: the primary reading always; alternatives only if it is implausible.
-    seeds: list[tuple[str, datetime]]
+    # Stage 1: around the primary reading; alternatives too if it is implausible.
     if start is None:
         seeds = [("ride start (no metadata)", r0)]
+        half = int(round((ride_s + motion.duration_s) * cfg.grid_hz))
     else:
         seeds = [cands[0]]
         if cfg.try_alternatives and not _in_span(start, ride, cfg, info.duration_s):
             seeds += [c for c in cands[1:] if _in_span(c[1], ride, cfg, info.duration_s)]
-    window_s = (r1 - r0).total_seconds() if start is None else cfg.search_window_s
-    half = int(round(window_s * cfg.grid_hz))
-    lags = np.arange(-half, half + 1, dtype=np.int64)
-    excl = int(round(cfg.peak_exclusion_s * cfg.grid_hz))
+        half = int(round(cfg.search_window_s * cfg.grid_hz))
+    fit = _search(vid_sig, fit_sig, r0, seeds, half, cfg)
+    accepted = fit is not None and fit.conf >= cfg.min_motion_confidence and not fit.at_edge
 
-    best: tuple[float, str, datetime, _Peak] | None = None
-    for name, seed in seeds:
-        l0 = int(round((seed - r0).total_seconds() * cfg.grid_hz))
-        peak = _find_peak(_correlate(vid_sig, fit_sig, l0, lags, min_n), lags, excl)
-        if peak is not None and (best is None or _confidence(peak) > best[0]):
-            best = (_confidence(peak), name, seed, peak)
-    if best is None:
+    # Stage 2: metadata is wrong by more than the window; look across the whole ride.
+    if not accepted and start is not None:
+        wide = int(round((ride_s + motion.duration_s) * cfg.grid_hz))
+        wfit = _search(vid_sig, fit_sig, r0, [("whole ride", r0)], wide, cfg)
+        if wfit is not None and wfit.conf >= cfg.min_motion_confidence:
+            fit, accepted = wfit, True
+            notes.append("metadata start was off by more than the search window")
+        elif fit is None:
+            fit = wfit
+    if fit is None:
         notes.append("video and ride do not overlap enough to correlate")
         return base
-
-    conf, name, seed, peak = best
-    if conf < cfg.min_motion_confidence:
+    if not accepted:
+        why = "peak at the edge of the search window" if fit.at_edge else "peak not distinct"
         notes.append(
-            f"motion alignment not confident (r={peak.r:.2f}, second={peak.r_second:.2f}); "
-            "falling back to metadata"
+            f"motion alignment not confident ({why}; r={fit.peak.r:.2f}, "
+            f"second={fit.peak.r_second:.2f}); falling back to metadata"
         )
         return base
-    offset = (seed - base_start).total_seconds() + peak.lag / cfg.grid_hz
-    if name not in ("metadata", "segment start"):
-        notes.append(f"configured metadata reading looked wrong; best reading was '{name}'")
+
+    peak = fit.peak
+    # motion bin k is centred on (k + 0.5) / grid_hz; fit sample j is at j / grid_hz
+    offset = (r0 - base_start).total_seconds() + (fit.l0 + peak.lag - 0.5) / cfg.grid_hz
+    if fit.name not in ("metadata", "segment start", "ride start (no metadata)", "whole ride"):
+        notes.append(f"configured metadata reading looked wrong; best reading was '{fit.name}'")
     notes.append(f"motion correlation r={peak.r:.2f}, second best {peak.r_second:.2f}")
     anchors = check_anchors(motion, ride, base_start, offset, cfg)
     if not any(a.residual_s is not None for a in anchors):
         notes.append("no stop/start anchors observed; alignment rests on speed variation only")
-    return SyncResult(offset, conf, "motion", anchors, notes, base_start, seg.path)
+    return SyncResult(offset, fit.conf, "motion", anchors, notes, base_start, seg.path)
 
 
 def estimate_offsets(
@@ -540,6 +622,8 @@ def estimate_offsets(
     manual_offsets_s: Sequence[float | None] | None = None,
 ) -> list[SyncResult]:
     """One :class:`SyncResult` per file (a ride may span several recordings/exports)."""
+    if manual_offsets_s is not None and len(manual_offsets_s) != len(videos):
+        raise ValueError("manual_offsets_s must have one entry per video")
     return [
         estimate_offset(
             v, ride, config, manual_offset_s=manual_offsets_s[i] if manual_offsets_s else None
@@ -558,9 +642,11 @@ def verify_offset(
 ) -> VerifyResult:
     """Check known stops: the fit's speed->0 should line up with the video going still.
 
-    ``result`` is a :class:`SyncResult` or a bare offset (then the video start is re-read
-    from the segment / metadata). Passes when most observable anchors agree within
-    ``config.verify_tolerance_s``.
+    ``result`` is a :class:`SyncResult` (preferred; its ``video_start_utc`` is the base) or a
+    bare offset, which is taken relative to the *primary* start (segment ``start_utc`` or the
+    configured metadata reading), not any alternative reading. Passes when most observable
+    anchors agree within ``config.verify_tolerance_s``. Raises :class:`SyncError` if the
+    video cannot be read.
     """
     cfg = config or SyncConfig()
     seg = video if isinstance(video, VideoSegment) else VideoSegment(Path(video))

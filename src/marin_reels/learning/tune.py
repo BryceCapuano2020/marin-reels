@@ -48,6 +48,7 @@ from marin_reels.learning.outcome import (
     compute_outcomes,
     load_post_metrics,
 )
+from marin_reels.scoring import apply_flag_penalties
 from marin_reels.store import Store
 
 DEFAULT_SCORING: Mapping[str, float] = {
@@ -115,11 +116,9 @@ def split_weights(weights: Mapping[str, Any] | None) -> tuple[dict[str, float], 
     if not weights:
         return dict(DEFAULT_SCORING), {}
     nested = weights.get("scoring")
-    scoring = (
-        {k: float(v) for k, v in nested.items()}
-        if isinstance(nested, Mapping)
-        else {k: float(weights[k]) for k in SCORE_KEYS if k in weights}
-    )
+    scoring = {k: float(v) for k, v in nested.items()} if isinstance(nested, Mapping) else {}
+    # Flat keys are what scoring.ScoringWeights.from_mapping reads, so they win on conflict.
+    scoring.update({k: float(weights[k]) for k in SCORE_KEYS if k in weights})
     ranker_raw = weights.get("ranker")
     ranker = {k: float(v) for k, v in ranker_raw.items()} if isinstance(ranker_raw, Mapping) else {}
     return {**DEFAULT_SCORING, **scoring}, ranker
@@ -143,6 +142,7 @@ def rank_clip(features: ClipFeatures, weights: Mapping[str, Any] | None = None) 
         if wsum > 0
         else 0.0
     )
+    base = apply_flag_penalties(base, features.flags)
     if not ranker:
         return base
     enc = encode_features(features)
@@ -178,7 +178,7 @@ def rerank_queue(store: Store, weights: Mapping[str, Any] | None = None) -> list
 
 
 def _solve(a: FloatArray, b: FloatArray) -> FloatArray:
-    return np.linalg.solve(a, b)
+    return np.linalg.lstsq(a, b, rcond=None)[0]
 
 
 def trust_factor(n: int, cfg: TuneConfig) -> float:
@@ -247,7 +247,9 @@ def fit_scoring(
     """Shrunk, capped update of the telemetry / visual_interest / rider_reaction blend. Only
     clips that have all three scores take part."""
     base = {k: max(float(current.get(k, DEFAULT_SCORING[k])), 0.0) for k in SCORE_KEYS}
-    total = sum(base.values()) or 1.0
+    if sum(base.values()) <= 0:
+        base = dict(DEFAULT_SCORING)
+    total = sum(base.values())
     w0 = {k: v / total for k, v in base.items()}
     rows = [(f, t) for f, t in zip(features, y, strict=True) if len(f.scores()) == len(SCORE_KEYS)]
     if len(rows) < cfg.min_posts:

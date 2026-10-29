@@ -9,6 +9,7 @@ and only fire when there is enough data behind them.
 from __future__ import annotations
 
 import html
+import math
 import statistics
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -553,7 +554,7 @@ code{background:var(--card);padding:1px 4px;border-radius:4px}
 def svg_bars(items: Sequence[tuple[str, float | None, str]], title: str) -> str:
     """Horizontal bar chart; each item is (label, value, value text). Zero-centred, so negative
     values grow left in the "negative" colour."""
-    rows = [(a, v, t) for a, v, t in items if v is not None]
+    rows = [(a, v, t) for a, v, t in items if v is not None and math.isfinite(v)]
     if not rows:
         return ""
     width, label_w, row_h, pad = 640, 130, 26, 6

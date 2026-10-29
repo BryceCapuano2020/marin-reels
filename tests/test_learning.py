@@ -7,10 +7,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from marin_reels.learning.experiments import ExperimentConfig, compare_arms, run_experiments
 from marin_reels.learning.features import (
+    ClipFeatures,
     encode_features,
     encode_frame,
     extract_features,
@@ -32,6 +34,8 @@ from marin_reels.learning.report import (
 )
 from marin_reels.learning.tune import (
     TuneConfig,
+    fit_ranker,
+    fit_scoring,
     make_weights,
     rank_clip,
     rerank_queue,
@@ -40,6 +44,7 @@ from marin_reels.learning.tune import (
 )
 from marin_reels.learning.weekly import run_weekly
 from marin_reels.moments import Moment
+from marin_reels.scoring import ScoringWeights
 from marin_reels.store import Metrics, Ride, Store, open_store
 
 NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)  # a Monday
@@ -356,6 +361,11 @@ def test_tune_scoring_blend_follows_visual_interest(st: Store) -> None:
         assert stored.weights[k] == pytest.approx(v)
     assert stored.weights["scoring"] == res.weights["scoring"]
     assert split_weights(stored.weights)[0] == scoring
+    sw = ScoringWeights.from_mapping(stored.weights)
+    assert (sw.telemetry, sw.visual_interest, sw.rider_reaction) == pytest.approx(
+        (scoring["telemetry"], scoring["visual_interest"], scoring["rider_reaction"])
+    )
+    assert sw.visual_interest > 0.36
 
 
 def test_tune_too_few_posts_changes_nothing(st: Store) -> None:
@@ -380,6 +390,7 @@ def test_per_update_cap_and_repeated_updates(st: Store) -> None:
     first = tune_weights(st, cfg)
     assert abs(first.weights["ranker"]["type=climb"]) <= 0.004 + 1e-9
     assert all(abs(c.delta) <= 0.004 + 1e-9 for c in first.changes if c.group == "ranker")
+    assert all(abs(c.delta) <= 0.01 + 1e-9 for c in first.changes if c.group == "scoring")
     second = tune_weights(st, cfg)
     assert second.weights["ranker"]["type=climb"] > first.weights["ranker"]["type=climb"]
     assert second.weights["ranker"]["type=climb"] <= 0.008 + 1e-9
@@ -589,3 +600,72 @@ def test_run_weekly_is_safe_on_empty_store(st: Store, tmp_path: Path) -> None:
     res = run_weekly(st, NOW, tmp_path / "r")
     assert not res.tune.updated and res.reranked == []
     assert res.html_path.exists() and res.markdown_path.exists()
+
+
+def _linear_feats(n: int = 14) -> tuple[list[ClipFeatures], list[float]]:
+    feats = [ClipFeatures(clip_id=i, face_share=(i % 7) / 7) for i in range(n)]
+    y = [
+        3.0 * f.face_share + 0.2 * ((i * 5) % 3 - 1)
+        for i, f in enumerate(feats)
+        if f.face_share is not None
+    ]
+    return feats, y
+
+
+def test_ridge_huge_penalty_leaves_weights_unchanged() -> None:
+    feats, y = _linear_feats()
+    cfg = TuneConfig(
+        prior_strength=1e9, full_trust_posts=1, max_ranker_step=10, max_ranker_weight=10
+    )
+    new, changes = fit_ranker(feats, y, {}, cfg)
+    assert new == {} and changes == []
+
+
+def test_ridge_tiny_penalty_matches_ols() -> None:
+    feats, y = _linear_feats()
+    cfg = TuneConfig(
+        prior_strength=1e-9, full_trust_posts=1, max_ranker_step=10, max_ranker_weight=10
+    )
+    new, _ = fit_ranker(feats, y, {}, cfg)
+    x = np.array([f.face_share for f in feats], dtype=float)
+    slope = np.polyfit(x, np.array(y), 1)[0]
+    assert new["face_share"] == pytest.approx(slope * cfg.rank_scale, abs=1e-4)
+
+
+def test_zero_prior_strength_with_collinear_columns_does_not_crash(st: Store) -> None:
+    seed_type_driven(st, 30)
+    res = tune_weights(st, TuneConfig(prior_strength=0.0), save=False)
+    assert res.updated and res.weights["ranker"]["type=climb"] > 0
+
+
+def test_all_zero_scoring_weights_fall_back_to_defaults(st: Store) -> None:
+    seed_score_driven(st, 30)
+    feats = [extract_for_clip(st, c) for c in st.list_clips()]
+    targets = clip_targets(compute_outcomes(load_post_metrics(st)))
+    y = [targets[f.clip_id] for f in feats]
+    zero = {"telemetry": 0.0, "visual_interest": 0.0, "rider_reaction": 0.0}
+    new, _ = fit_scoring(feats, y, zero, TuneConfig())
+    assert all(np.isfinite(v) for v in new.values())
+    assert sum(new.values()) == pytest.approx(1.0, abs=1e-4)
+    few, none = fit_scoring(feats[:3], y[:3], zero, TuneConfig())
+    assert sum(few.values()) == pytest.approx(1.0) and none == []
+
+
+def test_flagged_clip_ranks_below_identical_clean_clip(st: Store) -> None:
+    st.add_ride(Ride(id="r", folder="f"))
+    scores = {"scores": {"telemetry": 0.8, "visual_interest": 0.8, "rider_reaction": 0.8}}
+    clean = st.add_clip("r", features=scores, status="queued")
+    flagged = st.add_clip(
+        "r", features={**scores, "flags": ["blur", "wind_noise"]}, status="queued"
+    )
+    st.save_weights(
+        make_weights(
+            {"telemetry": 1.0, "visual_interest": 1.0, "rider_reaction": 1.0}, {"type=scenic": 0.05}
+        ),
+        "t",
+    )
+    rerank_queue(st)
+    a, b = st.get_clip(clean.id), st.get_clip(flagged.id)
+    assert b.rank_score < a.rank_score
+    assert a.rank_score == pytest.approx(0.85)
+    assert b.rank_score == pytest.approx(0.8 * 0.6 * 0.85 + 0.05)

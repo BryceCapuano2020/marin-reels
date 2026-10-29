@@ -7,7 +7,8 @@ Raw inputs (all optional, so partial data degrades gracefully):
   of widget names, ``camera_path``: either a summary dict ``{"road_share", "rider_share",
   "scenery_share", "moves"}`` or a list of keyframes (moves = len - 1), ``face_share`` (0-1),
   ``spot``, ``scores``: ``{"telemetry", "visual_interest", "rider_reaction"}`` (0-1) and
-  ``experiment``: ``{"name": ..., "arm": ...}``.
+  ``experiment``: ``{"name": ..., "arm": ...}`` and ``flags``: scoring flag strings
+  (blur, too_dark, ...) whose penalties the ranker applies.
 * The clip's moment (kind, score, tags, spot) for content type and telemetry tags.
 * Bryce's notes, turned into signed keyword features by :data:`NOTE_RULES`.
 * The post (slot, posted weekday, trial flag) when the clip has been posted.
@@ -92,6 +93,7 @@ class ClipFeatures:
     note_signals: Mapping[str, float] = field(default_factory=dict)
     note_sentiment: float = 0.0
     experiment: Mapping[str, str] | None = None
+    flags: tuple[str, ...] = ()
 
     @property
     def has_spot(self) -> bool:
@@ -210,6 +212,8 @@ def extract_features(
         if isinstance(exp_raw, Mapping) and "name" in exp_raw and "arm" in exp_raw
         else None
     )
+    flags_raw = raw.get("flags")
+    flags = tuple(sorted({str(x) for x in flags_raw})) if isinstance(flags_raw, list) else ()
     length = clip.duration_s if clip.duration_s is not None else _num(raw.get("duration_s"))
     signals, sentiment = note_features(notes)
 
@@ -237,6 +241,7 @@ def extract_features(
         note_signals=signals,
         note_sentiment=sentiment,
         experiment=experiment,
+        flags=flags,
     )
 
 

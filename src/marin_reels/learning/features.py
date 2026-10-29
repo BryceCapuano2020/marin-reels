@@ -176,7 +176,10 @@ def extract_features(
 ) -> ClipFeatures:
     """Pure feature extraction for one clip (see the module docstring for the inputs)."""
     raw = clip.features
-    tags = moment.tags if moment is not None else {}
+    tags: Mapping[str, Any] = moment.tags if moment is not None else {}
+    snap = raw.get("moment")  # pipeline snapshot: survives the moment row being deleted
+    if moment is None and isinstance(snap, Mapping) and isinstance(snap.get("tags"), Mapping):
+        tags = snap["tags"]
 
     scores_raw = raw.get("scores")
     scores: Mapping[str, Any] = scores_raw if isinstance(scores_raw, Mapping) else {}

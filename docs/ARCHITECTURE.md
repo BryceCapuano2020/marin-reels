@@ -43,3 +43,36 @@ $MARIN_REELS_HOME (default: current dir)       # see marin_reels.paths
 - No real ride data or credentials in git or CI. Tests that need ffmpeg generate media with `lavfi` sources (`testsrc2`, `sine`, `anoisesrc`); keep generated media tiny (low res, a few seconds).
 - External services (Gemini, Instagram) sit behind a protocol with a fake; real calls only behind explicit CLI commands, keys from `.env`.
 - `cli.py` subcommands are thin wrappers over library functions.
+
+## Pipeline and CLI
+
+`pipeline.process_ride(ride_dir, store, config, *, scorer, caption_writer, dry_run, force, manual_offset_s)` runs a `rides/<ride_id>/` folder (one `.fit`, zero or more `.mp4/.mov/.m4v` exports): load + summarize -> store ride and moments -> sync each video (`estimate_offsets`; below the confidence threshold the ride becomes `needs_sync` and stops, retry with `ingest --offset S`) -> map moment windows onto footage (`fit_utc = video_start_utc + video_t + offset_s`, clamped to file bounds, uncovered moments dropped) -> top N non-overlapping candidates by moment score -> score (Gemini / fake / telemetry only) -> sort by `overall_score` -> for each until K clips are kept: wind check (too windy: drop, try the next), camera path (Gemini suggestions or default director, trimmed to the scorer's best sub-window), overlay track, render, thumbnail (frame at the peak), caption -> `store.add_clip(status="queued")`. Ride statuses: `processed`, `needs_sync`, `no_footage`. No video at all stores the ride and moments and reports "no footage".
+
+Idempotency: a ride with any clip rows is skipped. `--force` archives the old clips (status `rejected` plus a `[pipeline] superseded` note; `posted` clips untouched) and rebuilds. `--dry-run` writes nothing and renders/scores nothing.
+
+Clip `render_path` / `thumbnail_path` are relative to `paths.out` (review media root, publish `JobConfig.home`).
+
+### Clip `features` JSON (read by the learning loop)
+
+```json
+{
+  "content_type": "descent|climb|scenic|data|stop|spot",   // fast_descent->descent, climb/steep_climb->climb,
+                                                           // summit->scenic, power_spike/hr_peak->data
+  "kind": "fast_descent",                                  // the moment kind
+  "overlays": ["speed", "grade"],                          // widget names from overlays.plan_overlays
+  "camera_path": {"road_share": 0.7, "rider_share": 0.2, "scenery_share": 0.1, "moves": 2},
+  "face_share": 0.2,                                       // == rider_share
+  "spot": "Hawk Hill",                                     // or null
+  "scores": {"telemetry": 0.8, "visual_interest": 0.6, "rider_reaction": 0.4},  // Gemini keys omitted when unscored
+  "trial": false,
+  "flags": ["wind_noise"],                                 // ScoreResult.flags; [] when unscored. "wind_noise" is
+                                                           // also added when wind_ratio > PipelineConfig.wind_warn_ratio (0.7)
+  "audio": {"wind_ratio": 0.42},
+  "source": {"video": "export.mp4", "start_s": 12.0, "end_s": 40.0},   // video-relative
+  "sync": {"offset_s": 0.5, "confidence": 0.9}
+}
+```
+
+### CLI
+
+`ingest <ride_dir|ride_id> [--fake-ai] [--offset S] [--force] [--dry-run]`, `watch [--fake-ai]` (polling; run in a terminal or under launchd), `sync <ride_dir>`, `render-moment <ride_dir> --moment N [--out P]`, `review [--port 8765]`, `queue`, `post [--dry-run]`, `pull-metrics [--dry-run]`, `schedule install|uninstall|show`. All use `MARIN_REELS_HOME`; errors are one line on stderr with exit 1. Scorer choice: `--fake-ai` -> `FakeScorer`, else `GEMINI_API_KEY` -> `GeminiScorer`, else telemetry only.

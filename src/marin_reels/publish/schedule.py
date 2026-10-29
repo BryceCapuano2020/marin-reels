@@ -28,6 +28,8 @@ Runner = Callable[[Sequence[str]], int]  # returns the exit code
 
 DAILY = "daily"
 METRICS = "metrics"
+WEEKLY = "weekly"
+KINDS = (DAILY, METRICS, WEEKLY)
 
 
 def launch_agents_dir() -> Path:
@@ -54,6 +56,7 @@ def render_plist(
     times: Sequence[time],
     home: Path,
     log_name: str,
+    weekday: int | None = None,
 ) -> bytes:
     """Render one LaunchAgent plist (pure)."""
     logs = home / "out" / "logs"
@@ -65,7 +68,14 @@ def render_plist(
             "MARIN_REELS_HOME": str(home),
             "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
         },
-        "StartCalendarInterval": [{"Hour": t.hour, "Minute": t.minute} for t in times],
+        "StartCalendarInterval": [
+            {
+                **({} if weekday is None else {"Weekday": weekday}),
+                "Hour": t.hour,
+                "Minute": t.minute,
+            }
+            for t in times
+        ],
         "StandardOutPath": str(logs / f"{log_name}.log"),
         "StandardErrorPath": str(logs / f"{log_name}.err.log"),
         "RunAtLoad": False,
@@ -77,7 +87,7 @@ def render_plist(
 def render_all(
     config: ScheduleConfig, home: Path, executable: Path | None = None
 ) -> dict[str, bytes]:
-    """kind -> plist bytes for both agents."""
+    """kind -> plist bytes for all three agents."""
     exe = str(executable or default_executable())
     return {
         DAILY: render_plist(
@@ -93,6 +103,14 @@ def render_all(
             times=config.metrics_times,
             home=home,
             log_name="metrics",
+        ),
+        WEEKLY: render_plist(
+            label=label(config, WEEKLY),
+            program_args=[exe, *config.weekly_args],
+            times=(config.weekly_time,),
+            home=home,
+            log_name="weekly",
+            weekday=config.weekly_weekday,
         ),
     }
 
@@ -152,7 +170,7 @@ def uninstall(
     """Unload and delete the plists. Returns the paths that were removed."""
     domain = f"gui/{os.getuid() if uid is None else uid}"
     removed: list[Path] = []
-    for kind in (DAILY, METRICS):
+    for kind in KINDS:
         path = plist_path(config, kind, agents_dir)
         runner(["launchctl", "bootout", f"{domain}/{label(config, kind)}"])
         if path.exists():

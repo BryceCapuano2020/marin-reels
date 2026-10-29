@@ -49,6 +49,9 @@ def test_render_all_has_post_and_metrics(tmp_path: Path) -> None:
     assert metrics["Label"] == "com.marinreels.metrics"
     assert metrics["ProgramArguments"] == ["/x/marin-reels", "pull-metrics"]
     assert len(metrics["StartCalendarInterval"]) == 3
+    weekly = plistlib.loads(out["weekly"])
+    assert weekly["ProgramArguments"] == ["/x/marin-reels", "weekly"]
+    assert weekly["StartCalendarInterval"] == [{"Weekday": 0, "Hour": 19, "Minute": 0}]
 
 
 def test_install_and_uninstall_use_runner(tmp_path: Path) -> None:
@@ -62,7 +65,7 @@ def test_install_and_uninstall_use_runner(tmp_path: Path) -> None:
     paths = install(
         CFG, tmp_path, executable=Path("/x/marin-reels"), agents_dir=agents, runner=runner, uid=501
     )
-    assert paths == [plist_path(CFG, "daily", agents), plist_path(CFG, "metrics", agents)]
+    assert paths == [plist_path(CFG, k, agents) for k in ("daily", "metrics", "weekly")]
     assert all(p.exists() for p in paths)
     assert (tmp_path / "out" / "logs").is_dir()
     assert ["launchctl", "bootstrap", "gui/501", str(paths[0])] in cmds
@@ -71,7 +74,7 @@ def test_install_and_uninstall_use_runner(tmp_path: Path) -> None:
     cmds.clear()
     removed = uninstall(CFG, agents_dir=agents, runner=runner, uid=501)
     assert removed == paths and not any(p.exists() for p in paths)
-    assert all(c[1] == "bootout" for c in cmds) and len(cmds) == 2
+    assert all(c[1] == "bootout" for c in cmds) and len(cmds) == 3
 
 
 def test_bootstrap_retried_then_succeeds(tmp_path: Path) -> None:
@@ -88,7 +91,7 @@ def test_bootstrap_retried_then_succeeds(tmp_path: Path) -> None:
         CFG, tmp_path, executable=Path("/x"), agents_dir=tmp_path / "la", runner=runner,
         uid=1, sleep=sleeps.append,
     )  # fmt: skip
-    assert calls["bootstrap"] == 4 and len(sleeps) == 2  # 3 tries for daily, 1 for metrics
+    assert calls["bootstrap"] == 5 and len(sleeps) == 2  # 3 tries for daily, 1 each for the others
 
 
 def test_bootstrap_final_failure_raises(tmp_path: Path) -> None:

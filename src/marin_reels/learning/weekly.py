@@ -38,14 +38,25 @@ class WeeklyResult:
 
 
 def run_weekly(
-    store: Store, now: datetime, out_dir: Path | str, cfg: LearningConfig | None = None
+    store: Store,
+    now: datetime,
+    out_dir: Path | str,
+    cfg: LearningConfig | None = None,
+    *,
+    dry_run: bool = False,
 ) -> WeeklyResult:
+    """Retune, rerank, report. ``dry_run`` computes everything but saves no weights, leaves the
+    queue ranking alone and writes no files (the returned paths are where they would go)."""
     cfg = cfg or LearningConfig()
     tune_cfg = replace(cfg.tune, outcome=cfg.outcome)
     exp_cfg = replace(cfg.experiments, outcome=cfg.outcome)
     rep_cfg = replace(cfg.report, outcome=cfg.outcome, experiments=exp_cfg)
-    tuned = tune_weights(store, tune_cfg)
-    reranked = rerank_queue(store)
+    tuned = tune_weights(store, tune_cfg, save=not dry_run)
+    reranked = [] if dry_run else rerank_queue(store)
     report = build_weekly_report(store, now, rep_cfg)
-    md, ht = write_report(report, out_dir)
+    if dry_run:
+        stem = report.now.date().isoformat()
+        md, ht = Path(out_dir) / f"{stem}.md", Path(out_dir) / f"{stem}.html"
+    else:
+        md, ht = write_report(report, out_dir)
     return WeeklyResult(tuned, reranked, report, md, ht)

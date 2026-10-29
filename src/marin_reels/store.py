@@ -111,7 +111,19 @@ CREATE TABLE ranking_weights (
 )
 """
 
-MIGRATIONS: list[str] = [_V1]
+_V2 = """
+CREATE TABLE publish_intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+    container_id TEXT NOT NULL,
+    caption TEXT NOT NULL,
+    slot TEXT,
+    is_trial INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL
+)
+"""
+
+MIGRATIONS: list[str] = [_V1, _V2]
 RANK_EPS = 1e-6  # smallest rank gap move_rank leaves between neighbours
 DEFAULT_MAX_POST_ATTEMPTS = 3
 # How long after posting a bucket may still be captured; later it is skipped.
@@ -225,6 +237,19 @@ class Post:
     is_trial: bool
     status: str
     error: str | None
+
+
+@dataclass(frozen=True)
+class PublishIntent:
+    """A media_publish call that was (or may have been) sent but whose outcome is unrecorded."""
+
+    id: int
+    clip_id: int
+    container_id: str
+    caption: str
+    slot: str | None
+    is_trial: bool
+    started_at: datetime
 
 
 @dataclass(frozen=True)
@@ -713,6 +738,50 @@ class Store:
     def last_post_time(self) -> datetime | None:
         r = self._conn.execute("SELECT MAX(posted_at) FROM posts WHERE status='posted'").fetchone()
         return _dt(r[0])
+
+    # --- publish intents (crash/timeout safety around media_publish) ---------------------
+
+    def begin_publish(
+        self,
+        clip_id: int,
+        container_id: str,
+        caption: str,
+        *,
+        started_at: datetime,
+        slot: str | None = None,
+        is_trial: bool = False,
+    ) -> PublishIntent:
+        """Persist that ``container_id`` is about to be published, *before* media_publish, so a
+        later run can reconcile it instead of creating (and posting) a second container."""
+        self.get_clip(clip_id)
+        with self._tx() as c:
+            cur = c.execute(
+                """INSERT INTO publish_intents (clip_id, container_id, caption, slot, is_trial,
+                       started_at) VALUES (?,?,?,?,?,?)""",
+                (clip_id, container_id, caption, slot, int(is_trial), _ts(started_at)),
+            )
+            assert cur.lastrowid is not None
+            intent_id = cur.lastrowid
+        return PublishIntent(intent_id, clip_id, container_id, caption, slot, is_trial, started_at)
+
+    def pending_publishes(self) -> list[PublishIntent]:
+        rows = self._conn.execute("SELECT * FROM publish_intents ORDER BY id").fetchall()
+        return [
+            PublishIntent(
+                r["id"],
+                r["clip_id"],
+                r["container_id"],
+                r["caption"],
+                r["slot"],
+                bool(r["is_trial"]),
+                _req_dt(r["started_at"]),
+            )
+            for r in rows
+        ]
+
+    def resolve_publish(self, intent_id: int) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM publish_intents WHERE id=?", (intent_id,))
 
     # --- metrics -----------------------------------------------------------------------
 

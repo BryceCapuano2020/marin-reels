@@ -29,7 +29,7 @@ $MARIN_REELS_HOME (default: current dir)       # see marin_reels.paths
 | Director | `director.py` | `default_director(moment) -> list[CameraKeyframe]` (no Gemini); `camera_path_from_suggestions(result)` (also in `scoring`) rate-limits Gemini's view suggestions |
 | Captions | `captions.py` | `CaptionWriter.draft(CaptionContext) -> CaptionDraft` (Gemini with template fallback; fake in tests); `load_style_examples(store)` for few-shot |
 | Gemini plumbing | `gemini.py` | shared config (model, prices), retries, cost logging; key from `GEMINI_API_KEY` |
-| Publish | `publish/` | Instagram Graph API client + daily job (20 h guard, slot rotation, skip on empty queue); `--dry-run` |
+| Publish | `publish/` | Instagram Graph API client + daily job (daily guard, slot rotation, skip on empty queue); `--dry-run` |
 | Learning | `learning/` | insights pull, feature log, weight retune, weekly report |
 
 ### Render conventions

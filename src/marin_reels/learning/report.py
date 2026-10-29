@@ -294,7 +294,7 @@ def make_suggestions(
     out: list[str] = []
     if not rep.posts_this_week:
         out.append(
-            "Nothing was posted this week. Check the queue, the daily job and the 20 h guard."
+            "Nothing was posted this week. Check the queue, the daily job and the posting guard."
         )
     if rep.queue_depth < cfg.min_queue:
         out.append(

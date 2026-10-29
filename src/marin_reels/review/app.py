@@ -37,6 +37,21 @@ def _fmt_dt(dt: datetime | None) -> str:
     return "never" if dt is None else dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _fmt_feature(v: object) -> str:
+    """Render a clip feature value (nested dicts/lists from the pipeline) as short text."""
+    if isinstance(v, float):
+        return f"{v:.2f}".rstrip("0").rstrip(".")
+    if isinstance(v, dict):
+        return (
+            ", ".join(f"{k.replace('_', ' ')}: {_fmt_feature(x)}" for k, x in v.items()) or "none"
+        )
+    if isinstance(v, list | tuple):
+        return ", ".join(_fmt_feature(x) for x in v) or "none"
+    if v is None:
+        return "none"
+    return str(v)
+
+
 def _ago(dt: datetime | None, now: datetime) -> str:
     if dt is None:
         return ""
@@ -73,6 +88,7 @@ def create_app(store_path: Path | str, media_root: Path | str) -> FastAPI:
 
     templates.env.globals["media_url"] = media_url
     templates.env.filters["fmt_dt"] = _fmt_dt
+    templates.env.filters["fmt_feature"] = _fmt_feature
 
     def get_store() -> Any:
         store = open_store(db_path)

@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Clip {{ clip.id }}{% endblock %}
+{% block body %}
+{% set video = media_url(clip.render_path) %}
+<p><a href="/">&larr; Queue</a></p>
+<div class="detail">
+  <div>
+    {% if video %}
+    <video controls playsinline preload="metadata" src="{{ video }}"
+           {% if media_url(clip.thumbnail_path) %}poster="{{ media_url(clip.thumbnail_path) }}"{% endif %}></video>
+    {% else %}
+    <div class="noprev">No preview available</div>
+    {% endif %}
+  </div>
+
+  <div class="panel card">
+    <div>
+      <h2 style="margin:0">{{ (item.kind or "clip")|replace("_", " ")|capitalize }}{% if item.spot %} · {{ item.spot }}{% endif %}</h2>
+      <div class="sub">{{ clip.ride_id }} · clip #{{ clip.id }}</div>
+    </div>
+    <div><span class="status {{ clip.status }}">{{ clip.status }}</span></div>
+
+    {% if item.tags %}
+    <div class="chips">
+      {% for k, v in item.tags.items() %}<span class="chip">{{ k|replace("_", " ") }}: {{ v }}</span>{% endfor %}
+    </div>
+    {% endif %}
+
+    <dl class="facts">
+      {% if clip.duration_s %}<dt>Length</dt><dd>{{ "%.0f"|format(clip.duration_s) }} s</dd>{% endif %}
+      <dt>Rank</dt><dd>{{ "%.2f"|format(clip.rank) }} (#{{ position }} of {{ peer_count }} {{ clip.status }})</dd>
+      {% for k, v in clip.features.items() %}<dt>{{ k|replace("_", " ") }}</dt><dd>{{ v }}</dd>{% endfor %}
+      {% for p in posts %}<dt>Post</dt><dd>{{ p.status }} {{ p.posted_at | fmt_dt }}{% if p.permalink %} · <a href="{{ p.permalink }}">link</a>{% endif %}{% if p.error %} · {{ p.error }}{% endif %}</dd>{% endfor %}
+    </dl>
+
+    <div class="actions">
+      <form method="post" action="/clips/{{ clip.id }}/approve"><button class="primary">Approve</button></form>
+      <form method="post" action="/clips/{{ clip.id }}/reject"><button class="danger">Reject</button></form>
+      <form method="post" action="/clips/{{ clip.id }}/move"><input type="hidden" name="direction" value="up"><button title="Raise priority">&uarr; Priority</button></form>
+      <form method="post" action="/clips/{{ clip.id }}/move"><input type="hidden" name="direction" value="down"><button title="Lower priority">&darr; Priority</button></form>
+    </div>
+
+    <h3>Caption</h3>
+    <form method="post" action="/clips/{{ clip.id }}/caption" class="panel" style="padding:0">
+      <textarea name="caption" rows="6" aria-label="Caption">{{ clip.caption }}</textarea>
+      <div class="actions"><button>Save caption</button></div>
+    </form>
+    {% if clip.caption_final is not none and clip.caption_draft %}
+    <details><summary class="sub">AI draft</summary><div class="draft">{{ clip.caption_draft }}</div></details>
+    {% endif %}
+
+    <h3>Notes</h3>
+    {% if notes %}
+    <ul class="notes">
+      {% for n in notes %}<li>{{ n.body }}<time datetime="{{ n.created_at.isoformat() }}">{{ n.created_at | fmt_dt }}</time></li>{% endfor %}
+    </ul>
+    {% else %}<div class="sub">No notes yet.</div>{% endif %}
+    <form method="post" action="/clips/{{ clip.id }}/note" class="panel" style="padding:0">
+      <textarea name="body" rows="2" placeholder="too long, more face, great angle…" aria-label="Note"></textarea>
+      <div class="actions"><button>Add note</button></div>
+    </form>
+  </div>
+</div>
+{% endblock %}

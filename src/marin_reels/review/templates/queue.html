@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Queue{% endblock %}
+{% block body %}
+<nav class="tabs">
+  {% for key, n in tabs.items() %}
+  <a href="/?status={{ key }}" class="{{ 'on' if key == tab }}">{{ key|capitalize }}<span class="n">{{ n }}</span></a>
+  {% endfor %}
+</nav>
+
+{% if not items %}
+<div class="card empty">
+  <p><b>Nothing here.</b></p>
+  <p>{% if tab == "review" %}No clips waiting for review.{% else %}No {{ tab }} clips.{% endif %}</p>
+</div>
+{% else %}
+<div class="list">
+  {% for it in items %}
+  {% set c = it.clip %}
+  {% set thumb = media_url(c.thumbnail_path) %}
+  <article class="card row">
+    <a href="/clips/{{ c.id }}">
+      {% if thumb %}<img class="thumb" src="{{ thumb }}" alt="" loading="lazy">
+      {% else %}<div class="thumb"></div>{% endif %}
+    </a>
+    <div>
+      <h2><a href="/clips/{{ c.id }}">{{ (it.kind or "clip")|replace("_", " ")|capitalize }}{% if it.spot %} · {{ it.spot }}{% endif %}</a></h2>
+      <div class="sub">{{ c.ride_id }}{% if c.duration_s %} · {{ "%.0f"|format(c.duration_s) }} s{% endif %} · rank {{ "%.2f"|format(c.rank) }}</div>
+      {% if c.caption %}<p class="cap">{{ c.caption }}</p>{% endif %}
+    </div>
+    <div class="side">
+      <span class="status {{ c.status }}">{{ c.status }}</span>
+      <div class="actions">
+        <form method="post" action="/clips/{{ c.id }}/move">
+          <input type="hidden" name="next" value="/?status={{ tab }}">
+          <input type="hidden" name="direction" value="up">
+          <button class="sm" title="Move up" aria-label="Move up">&uarr;</button>
+        </form>
+        <form method="post" action="/clips/{{ c.id }}/move">
+          <input type="hidden" name="next" value="/?status={{ tab }}">
+          <input type="hidden" name="direction" value="down">
+          <button class="sm" title="Move down" aria-label="Move down">&darr;</button>
+        </form>
+      </div>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}
